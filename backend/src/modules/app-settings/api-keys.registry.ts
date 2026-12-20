@@ -36,24 +36,6 @@ export const API_KEY_DEFINITIONS: ApiKeyDefinition[] = [
     isSecret: true,
     appliesLive: false,
     testable: true
-  },
-  {
-    key: "VAPI_PRIVATE_KEY",
-    envVar: "VAPI_PRIVATE_KEY",
-    label: "Vapi private key",
-    help: "Server-side key used to read and update voice agent system prompts. Applies immediately.",
-    isSecret: true,
-    appliesLive: true,
-    testable: true
-  },
-  {
-    key: "VAPI_PUBLIC_KEY",
-    envVar: "VAPI_PUBLIC_KEY",
-    label: "Vapi public key",
-    help: "Browser key used to start voice calls from the Call page. Not a secret — it is delivered to the browser by design. Applies immediately.",
-    isSecret: false,
-    appliesLive: true,
-    testable: false
   }
 ];
 

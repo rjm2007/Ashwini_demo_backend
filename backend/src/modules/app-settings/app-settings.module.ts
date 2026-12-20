@@ -8,7 +8,7 @@ import { AppSettingsController } from "./app-settings.controller";
   imports: [TypeOrmModule.forFeature([AppSettingEntity])],
   controllers: [AppSettingsController],
   providers: [AppSettingsService],
-  // Exported so other modules (currently vapi-agents) can resolve credentials
+  // Exported so other modules can resolve credentials
   // database-first instead of reading process.env directly.
   exports: [AppSettingsService]
 })

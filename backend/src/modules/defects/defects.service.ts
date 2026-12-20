@@ -205,6 +205,8 @@ export class DefectsService {
       }
     }
 
+    this.recordAvailabilityCheck(make, model, year, myMake, myModel, status, userId);
+
     return {
       status,
       message: message ?? AVAILABILITY_MESSAGES[status],
@@ -216,6 +218,27 @@ export class DefectsService {
         year: yr
       }))
     };
+  }
+
+  /** Logs the lookup for the analytics "demand gaps" list. Fire-and-forget:
+   *  a logging failure must never break the driver's request. */
+  private recordAvailabilityCheck(
+    make: string | undefined,
+    model: string | undefined,
+    year: number | undefined,
+    makeKey: string,
+    modelKey: string,
+    status: AvailabilityStatus,
+    userId?: string
+  ) {
+    const clip = (v: string | undefined) => (v ? v.trim().slice(0, 255) : null);
+    this.documentsRepo
+      .query(
+        `INSERT INTO availability_checks (make, model, year, make_key, model_key, status, user_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [clip(make), clip(model), year ?? null, makeKey.slice(0, 255), modelKey.slice(0, 255), status, userId ?? null]
+      )
+      .catch((err) => this.logger.warn(`availability_checks insert failed: ${err?.message ?? err}`));
   }
 
   private async callAi(

@@ -12,8 +12,6 @@ import { DashboardModule } from "./modules/dashboard/dashboard.module";
 import { SupportModule } from "./modules/support/support.module";
 import { CostModule } from "./modules/cost/cost.module";
 import { DefectsModule } from "./modules/defects/defects.module";
-import { VapiAgentsModule } from "./modules/vapi-agents/vapi-agents.module";
-import { CallsModule } from "./modules/calls/calls.module";
 import { AppSettingsModule } from "./modules/app-settings/app-settings.module";
 import { AnalyticsModule } from "./modules/analytics/analytics.module";
 
@@ -29,8 +27,6 @@ import { AnalyticsModule } from "./modules/analytics/analytics.module";
     SupportModule,
     CostModule,
     DefectsModule,
-    VapiAgentsModule,
-    CallsModule,
     AppSettingsModule,
     AnalyticsModule
   ],
@@ -43,9 +39,7 @@ import { AnalyticsModule } from "./modules/analytics/analytics.module";
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void {
-    // This function applies auth middleware to all endpoints except login
-    // and the public Vapi webhook (which cannot carry our JWT and is
-    // verified separately via the x-vapi-secret header in CallsWebhookController).
-    consumer.apply(AuthMiddleware).exclude("auth/login", "calls/webhook").forRoutes("*");
+    // Auth middleware on every endpoint except login.
+    consumer.apply(AuthMiddleware).exclude("auth/login").forRoutes("*");
   }
 }

@@ -5,7 +5,7 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "crypt
  *
  * Provider credentials entered through the admin UI are written to Postgres,
  * so they must not sit there in plaintext — a database dump would otherwise
- * hand over the OpenAI and Vapi keys directly.
+ * hand over the OpenAI key directly.
  *
  * The data key is derived with scrypt from SETTINGS_ENCRYPTION_KEY, falling
  * back to JWT_SECRET so an existing deployment does not need a new secret

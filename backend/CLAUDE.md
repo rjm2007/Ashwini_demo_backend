@@ -6,7 +6,7 @@ TypeORM against Postgres with `synchronize: false`. Schema changes are new idemp
 JWT (`JWT_SECRET` of 32+ chars or the API refuses to start, `JWT_EXPIRY`). Passwords are bcrypt only; manage them with `src/cli/set-password.ts`. The global `RolesGuard` (`common/guards/roles.guard.ts`) denies by default, so a route must be `@Public()` or carry `@Roles(...)`. Roles rank admin > reviewer > user.
 
 ## Modules (`src/modules/`)
-auth, documents (upload → S3 → ai-service parse), review (reviewer-approve / admin-approve / reject / archive / restore, S3 moves, Qdrant repository sync, triggers Act 2), query (chat sessions → ai-service `/query/answer`), defects (→ `/defect/answer`), dashboard, cost (proxy to ai-service), calls + vapi-agents (voice; not a priority now), app-settings (encrypted API keys), support.
+auth, documents (upload → S3 → ai-service parse), review (reviewer-approve / admin-approve / reject / archive / restore, S3 moves, Qdrant repository sync, triggers Act 2), query (chat sessions → ai-service `/query/answer`), defects (→ `/defect/answer`), dashboard, cost (proxy to ai-service), app-settings (encrypted API keys), support. Voice calls (Vapi) were removed on 2026-12-20; the `call_logs` and `agent_prompts` tables and the `VAPI_*` env values are kept, unused.
 
 ## Conventions
 - Calls to the ai-service go through `src/common/ai/ai-service.ts` (`aiFetch`, built-in timeouts).

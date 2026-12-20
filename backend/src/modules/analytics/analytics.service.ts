@@ -34,19 +34,23 @@ export class AnalyticsService {
 
   async getOverview(role: "admin" | "reviewer") {
     if (role !== "admin") {
+      // Reviewers: review work only. No cost, usage or LLM numbers.
       return { role, review: await this.review() };
     }
-    const [review, documents, usage, cost] = await Promise.all([
+    const [review, documents, usage, cost, pipeline, library] = await Promise.all([
       this.review(),
       this.documents(),
       this.usage(),
-      this.cost()
+      this.cost(),
+      this.pipeline(),
+      this.library()
     ]);
-    return { role, review, documents, usage, cost };
+    return { role, review, documents, usage, cost, pipeline, library };
   }
 
   private async review() {
-    const [counts, timing, dupes, byReviewer, recent] = await Promise.all([
+    const [insights, counts, timing, dupes, byReviewer, recent] = await Promise.all([
+      this.reviewInsights(),
       this.q(`
         SELECT
           COUNT(*) FILTER (
@@ -123,6 +127,7 @@ export class AnalyticsService {
     const t = timing[0] || {};
     const avgHours = numOrNull(t.avg_hours);
     return {
+      ...insights,
       pendingReview: num(c.pending_review),
       awaitingCertification: num(c.awaiting_certification),
       inProcessing: num(c.in_processing),
@@ -173,7 +178,7 @@ export class AnalyticsService {
   }
 
   private async usage() {
-    const [chat, defects, byDecision, byRole] = await Promise.all([
+    const [chat, defects, byDecision, byRole, daily, active] = await Promise.all([
       this.q(`
         SELECT COUNT(*)::int AS total,
                COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days')::int AS last_7d
@@ -185,20 +190,75 @@ export class AnalyticsService {
       this.q(`
         SELECT COALESCE(NULLIF(primary_decision, ''), 'unknown') AS key, COUNT(*)::int AS count
         FROM defects GROUP BY 1`),
-      this.q(`SELECT role::text AS key, COUNT(*)::int AS count FROM users GROUP BY 1`)
+      this.q(`SELECT role::text AS key, COUNT(*)::int AS count FROM users GROUP BY 1`),
+      this.q(`
+        WITH days AS (
+          SELECT generate_series(CURRENT_DATE - 29, CURRENT_DATE, INTERVAL '1 day')::date AS day
+        ),
+        d AS (
+          SELECT created_at::date AS day, COUNT(*) AS n FROM defects
+          WHERE created_at >= CURRENT_DATE - 29 GROUP BY 1
+        ),
+        q AS (
+          SELECT created_at::date AS day, COUNT(*) AS n FROM query_messages
+          WHERE role = 'user' AND created_at >= CURRENT_DATE - 29 GROUP BY 1
+        )
+        SELECT to_char(days.day, 'YYYY-MM-DD') AS day,
+               COALESCE(d.n, 0)::int AS defects, COALESCE(q.n, 0)::int AS questions
+        FROM days LEFT JOIN d USING (day) LEFT JOIN q USING (day)
+        ORDER BY days.day`),
+      // A driver (role "user") is active when they created a defect, asked a
+      // chat question or looked up a vehicle.
+      this.q(`
+        WITH act AS (
+          SELECT created_by AS uid, created_at AS at FROM defects
+            WHERE created_at >= NOW() - INTERVAL '30 days'
+          UNION ALL
+          SELECT s.user_id, m.created_at FROM query_messages m
+            JOIN query_sessions s ON s.id = m.session_id
+            WHERE m.role = 'user' AND m.created_at >= NOW() - INTERVAL '30 days'
+          UNION ALL
+          SELECT user_id, created_at FROM availability_checks
+            WHERE user_id IS NOT NULL AND created_at >= NOW() - INTERVAL '30 days'
+        )
+        SELECT COUNT(DISTINCT act.uid) FILTER (WHERE act.at >= NOW() - INTERVAL '7 days')::int AS d7,
+               COUNT(DISTINCT act.uid)::int AS d30
+        FROM act JOIN users u ON u.id = act.uid
+        WHERE u.role = 'user'`)
     ]);
+    const decisionMap = toMap(byDecision);
+    const verdictCounts = { covered: 0, possiblyCovered: 0, notCovered: 0, informationOnly: 0, noMatch: 0 };
+    for (const [raw, n] of Object.entries(decisionMap)) {
+      const key = raw.trim().toUpperCase().replace(/[\s-]+/g, "_");
+      if (key === "COVERED") verdictCounts.covered += n;
+      else if (key === "POSSIBLY_COVERED") verdictCounts.possiblyCovered += n;
+      else if (key === "NOT_COVERED") verdictCounts.notCovered += n;
+      else if (key === "INFORMATION_ONLY") verdictCounts.informationOnly += n;
+      else verdictCounts.noMatch += n;
+    }
+    const verdictTotal = Object.values(verdictCounts).reduce((a, b) => a + b, 0);
+    const rate = (n: number) => (verdictTotal > 0 ? round(n / verdictTotal, 4) : null);
     return {
       chatQuestions: num(chat[0]?.total),
       chatQuestions7d: num(chat[0]?.last_7d),
       defects: num(defects[0]?.total),
       defects7d: num(defects[0]?.last_7d),
-      defectsByDecision: toMap(byDecision),
-      usersByRole: toMap(byRole)
+      defectsByDecision: decisionMap,
+      usersByRole: toMap(byRole),
+      activeDrivers7d: num(active[0]?.d7),
+      activeDrivers30d: num(active[0]?.d30),
+      daily: daily.map((r) => ({ day: r.day, defects: num(r.defects), questions: num(r.questions) })),
+      verdicts: {
+        total: verdictTotal,
+        ...verdictCounts,
+        needsReviewRate: rate(verdictCounts.possiblyCovered),
+        missingInfoRate: rate(verdictCounts.informationOnly)
+      }
     };
   }
 
   private async cost() {
-    const [totals, byStage, byModel, daily] = await Promise.all([
+    const [totals, byStage, byModel, daily, unit] = await Promise.all([
       this.q(`
         SELECT
           COALESCE(SUM(usd_cost) FILTER (WHERE created_at >= date_trunc('day', NOW())), 0)::float AS today,
@@ -222,11 +282,29 @@ export class AnalyticsService {
         FROM generate_series(CURRENT_DATE - INTERVAL '29 days', CURRENT_DATE, INTERVAL '1 day') AS days(day)
         LEFT JOIN cost_events c ON c.created_at >= days.day AND c.created_at < days.day + INTERVAL '1 day'
         GROUP BY days.day
-        ORDER BY days.day ASC`)
+        ORDER BY days.day ASC`),
+      // Unit costs over the last 30 days. Document-processing calls are the
+      // ones tagged with a document (except why_matched, which runs when a
+      // defect is answered); everything else is answering drivers. Some
+      // processing calls are not tagged, so both figures are approximate.
+      this.q(`
+        SELECT
+          COALESCE(SUM(usd_cost) FILTER (WHERE document_id IS NOT NULL AND stage <> 'why_matched'), 0)::float AS proc_usd,
+          COUNT(DISTINCT document_id) FILTER (WHERE stage <> 'why_matched')::int AS proc_docs,
+          COALESCE(SUM(usd_cost) FILTER (WHERE document_id IS NULL OR stage = 'why_matched'), 0)::float AS answer_usd,
+          (SELECT COUNT(*) FROM defects WHERE created_at >= NOW() - INTERVAL '30 days')::int AS defects,
+          (SELECT COUNT(*) FROM query_messages
+             WHERE role = 'user' AND created_at >= NOW() - INTERVAL '30 days')::int AS questions,
+          EXTRACT(DAY FROM NOW())::int AS day_of_month,
+          EXTRACT(DAY FROM date_trunc('month', NOW()) + INTERVAL '1 month - 1 day')::int AS days_in_month
+        FROM cost_events
+        WHERE created_at >= NOW() - INTERVAL '30 days'`)
     ]);
     const t = totals[0] || {};
     const questions = num(t.questions);
     const docCount = num(t.doc_count);
+    const u = unit[0] || {};
+    const answers = num(u.defects) + num(u.questions);
     return {
       todayUsd: round(num(t.today)),
       monthUsd: round(num(t.month)),
@@ -235,7 +313,288 @@ export class AnalyticsService {
       avgPerDocumentUsd: docCount > 0 ? round(num(t.doc_usd) / docCount) : 0,
       byStage: byStage.map((r) => ({ stage: r.stage, usd: round(num(r.usd)), calls: num(r.calls) })),
       byModel: byModel.map((r) => ({ model: r.model, usd: round(num(r.usd)), calls: num(r.calls) })),
-      daily: daily.map((r) => ({ day: r.day, usd: round(num(r.usd)) }))
+      daily: daily.map((r) => ({ day: r.day, usd: round(num(r.usd)) })),
+      perProcessedDocumentUsd: num(u.proc_docs) > 0 ? round(num(u.proc_usd) / num(u.proc_docs)) : 0,
+      perAnswerUsd: answers > 0 ? round(num(u.answer_usd) / answers) : 0,
+      answers30d: answers,
+      projectedMonthUsd:
+        num(u.day_of_month) > 0 ? round((num(t.month) / num(u.day_of_month)) * num(u.days_in_month)) : 0
+    };
+  }
+
+  /**
+   * Reviewer-facing extras: what is waiting, how fast review moves, why
+   * uploads are refused, and which vehicles drivers want but cannot find.
+   * Shared by reviewers and admins; contains no cost numbers.
+   */
+  private async reviewInsights() {
+    const [queue, cert, failed, turnaround, weekly, reasons, dupes30, gaps] = await Promise.all([
+      this.q(`
+        SELECT
+          COUNT(*)::int AS total,
+          MIN(d.uploaded_at) AS oldest,
+          COUNT(*) FILTER (WHERE d.uploaded_at >= NOW() - INTERVAL '24 hours')::int AS under_24h,
+          COUNT(*) FILTER (
+            WHERE d.uploaded_at < NOW() - INTERVAL '24 hours' AND d.uploaded_at >= NOW() - INTERVAL '3 days'
+          )::int AS one_to_three,
+          COUNT(*) FILTER (WHERE d.uploaded_at < NOW() - INTERVAL '3 days')::int AS over_three
+        FROM documents d
+        LEFT JOIN reviews r ON r.document_id = d.id
+        WHERE d.current_repository = 'pending_review'
+          AND d.processing_status IN ('ready_for_review', 'awaiting_certification')
+          AND COALESCE(r.final_status::text, 'in_review') = 'in_review'`),
+      this.q(`
+        SELECT COUNT(*)::int AS total, MIN(r.reviewer_approved_at) AS oldest
+        FROM documents d
+        JOIN reviews r ON r.document_id = d.id
+        WHERE d.current_repository = 'pending_review' AND r.final_status = 'reviewer_approved'`),
+      this.q(`
+        SELECT id, original_filename, LEFT(error_message, 300) AS error, updated_at,
+               COUNT(*) OVER ()::int AS total
+        FROM documents
+        WHERE processing_status = 'failed'
+          AND current_repository <> 'archived'
+          AND updated_at >= NOW() - INTERVAL '30 days'
+        ORDER BY updated_at DESC
+        LIMIT 10`),
+      this.q(`
+        SELECT
+          percentile_cont(0.5) WITHIN GROUP (
+            ORDER BY EXTRACT(EPOCH FROM (r.reviewer_approved_at - d.uploaded_at)) / 3600.0
+          ) FILTER (WHERE r.reviewer_approved_at >= NOW() - INTERVAL '30 days')::float AS upload_to_review,
+          COUNT(*) FILTER (WHERE r.reviewer_approved_at >= NOW() - INTERVAL '30 days')::int AS upload_to_review_n,
+          percentile_cont(0.5) WITHIN GROUP (
+            ORDER BY EXTRACT(EPOCH FROM (r.admin_approved_at - r.reviewer_approved_at)) / 3600.0
+          ) FILTER (
+            WHERE r.final_status = 'certified' AND r.reviewer_approved_at IS NOT NULL
+              AND r.admin_approved_at >= NOW() - INTERVAL '30 days'
+          )::float AS review_to_cert,
+          COUNT(*) FILTER (
+            WHERE r.final_status = 'certified' AND r.reviewer_approved_at IS NOT NULL
+              AND r.admin_approved_at >= NOW() - INTERVAL '30 days'
+          )::int AS review_to_cert_n
+        FROM reviews r
+        JOIN documents d ON d.id = r.document_id`),
+      this.q(`
+        WITH weeks AS (
+          SELECT generate_series(
+            date_trunc('week', NOW() - INTERVAL '29 days'), date_trunc('week', NOW()), INTERVAL '1 week'
+          ) AS wk
+        ),
+        ev AS (
+          SELECT reviewer_approved_at AS at, 'approved' AS kind FROM reviews
+            WHERE reviewer_approved_at >= NOW() - INTERVAL '30 days'
+          UNION ALL
+          SELECT admin_approved_at, 'certified' FROM reviews
+            WHERE final_status = 'certified' AND admin_approved_at >= NOW() - INTERVAL '30 days'
+          UNION ALL
+          SELECT updated_at, 'rejected' FROM reviews
+            WHERE final_status = 'rejected' AND updated_at >= NOW() - INTERVAL '30 days'
+        )
+        SELECT to_char(w.wk, 'YYYY-MM-DD') AS week,
+               COUNT(ev.kind) FILTER (WHERE ev.kind = 'approved')::int AS approved,
+               COUNT(ev.kind) FILTER (WHERE ev.kind = 'certified')::int AS certified,
+               COUNT(ev.kind) FILTER (WHERE ev.kind = 'rejected')::int AS rejected
+        FROM weeks w
+        LEFT JOIN ev ON date_trunc('week', ev.at) = w.wk
+        GROUP BY w.wk
+        ORDER BY w.wk`),
+      this.q(`
+        SELECT MIN(TRIM(rejection_reason)) AS reason, COUNT(*)::int AS count
+        FROM reviews
+        WHERE final_status = 'rejected'
+          AND updated_at >= NOW() - INTERVAL '30 days'
+          AND COALESCE(TRIM(rejection_reason), '') <> ''
+        GROUP BY LOWER(TRIM(rejection_reason))
+        ORDER BY count DESC, reason ASC
+        LIMIT 5`),
+      this.q(`
+        SELECT COUNT(*) FILTER (WHERE kind = 'file_hash')::int AS file_hash,
+               COUNT(*) FILTER (WHERE kind = 'vehicle')::int AS vehicle
+        FROM duplicate_events
+        WHERE created_at >= NOW() - INTERVAL '30 days'`),
+      // Vehicles drivers looked up that have no certified warranty. Grouped
+      // on the normalised keys written by DefectsService; a group drops out
+      // once its latest lookup found something usable.
+      this.q(`
+        SELECT * FROM (
+          SELECT
+            (array_agg(make ORDER BY created_at DESC))[1] AS make,
+            (array_agg(model ORDER BY created_at DESC))[1] AS model,
+            year,
+            COUNT(*)::int AS requests,
+            COUNT(DISTINCT user_id)::int AS drivers,
+            MAX(created_at) AS last_at,
+            (array_agg(status ORDER BY created_at DESC))[1] AS last_status
+          FROM availability_checks
+          WHERE created_at >= NOW() - INTERVAL '90 days'
+          GROUP BY make_key, model_key, year
+        ) g
+        WHERE last_status IN ('not_found', 'pending_review')
+        ORDER BY requests DESC, last_at DESC
+        LIMIT 10`)
+    ]);
+
+    const qu = queue[0] || {};
+    const ce = cert[0] || {};
+    const t = turnaround[0] || {};
+    const d = dupes30[0] || {};
+    const hours = (v: unknown) => {
+      const n = numOrNull(v);
+      return n === null ? null : round(n, 2);
+    };
+    return {
+      queue: {
+        waitingForReviewer: num(qu.total),
+        oldestWaitingSince: iso(qu.oldest),
+        waitingForCertification: num(ce.total),
+        oldestCertificationSince: iso(ce.oldest),
+        age: {
+          under24h: num(qu.under_24h),
+          oneToThreeDays: num(qu.one_to_three),
+          overThreeDays: num(qu.over_three)
+        }
+      },
+      failedUploads30d: {
+        count: num(failed[0]?.total),
+        recent: failed.map((r) => ({
+          documentId: r.id,
+          filename: r.original_filename,
+          error: r.error ?? null,
+          at: iso(r.updated_at)
+        }))
+      },
+      turnaround30d: {
+        uploadToReviewerHours: hours(t.upload_to_review),
+        uploadToReviewerCount: num(t.upload_to_review_n),
+        reviewerToCertifiedHours: hours(t.review_to_cert),
+        reviewerToCertifiedCount: num(t.review_to_cert_n)
+      },
+      decisionsByWeek: weekly.map((r) => ({
+        weekStart: r.week,
+        approved: num(r.approved),
+        certified: num(r.certified),
+        rejected: num(r.rejected)
+      })),
+      topRejectionReasons30d: reasons.map((r) => ({ reason: r.reason, count: num(r.count) })),
+      duplicates30d: {
+        fileHash: num(d.file_hash),
+        vehicle: num(d.vehicle),
+        total: num(d.file_hash) + num(d.vehicle)
+      },
+      demandGaps: gaps.map((r) => ({
+        make: r.make,
+        model: r.model ?? null,
+        year: r.year === null || r.year === undefined ? null : Number(r.year),
+        requests: num(r.requests),
+        drivers: num(r.drivers),
+        lastAskedAt: iso(r.last_at),
+        status: r.last_status as "not_found" | "pending_review"
+      }))
+    };
+  }
+
+  /** Admin: is processing healthy and how long does it take. */
+  private async pipeline() {
+    const [outcome, durations, failures] = await Promise.all([
+      this.q(`
+        SELECT
+          COUNT(*) FILTER (WHERE processing_status = 'failed')::int AS failed,
+          COUNT(*) FILTER (
+            WHERE processing_status IN ('ready_for_review', 'awaiting_certification', 'processing_complete')
+          )::int AS succeeded,
+          COUNT(*) FILTER (
+            WHERE processing_status NOT IN
+              ('failed', 'ready_for_review', 'awaiting_certification', 'processing_complete')
+          )::int AS in_progress
+        FROM documents
+        WHERE uploaded_at >= NOW() - INTERVAL '30 days'`),
+      // One duration per document and act: the sum of its finished steps.
+      // Runs that are still going or stuck (any non-done step) are left out.
+      this.q(`
+        WITH per AS (
+          SELECT document_id, act, SUM(duration_ms) AS ms
+          FROM pipeline_events
+          WHERE created_at >= NOW() - INTERVAL '30 days'
+          GROUP BY document_id, act
+          HAVING BOOL_AND(status = 'done') AND SUM(duration_ms) IS NOT NULL
+        )
+        SELECT act, percentile_cont(0.5) WITHIN GROUP (ORDER BY ms)::float AS median_ms, COUNT(*)::int AS runs
+        FROM per GROUP BY act`),
+      this.q(`
+        SELECT id, original_filename, LEFT(error_message, 300) AS error, updated_at
+        FROM documents
+        WHERE processing_status = 'failed' AND updated_at >= NOW() - INTERVAL '30 days'
+        ORDER BY updated_at DESC
+        LIMIT 10`)
+    ]);
+    const o = outcome[0] || {};
+    const act = (n: number) => durations.find((r) => Number(r.act) === n);
+    const secs = (r?: Row) => (r && numOrNull(r.median_ms) !== null ? round(num(r.median_ms) / 1000, 1) : null);
+    const finished = num(o.succeeded) + num(o.failed);
+    return {
+      last30d: {
+        succeeded: num(o.succeeded),
+        failed: num(o.failed),
+        inProgress: num(o.in_progress),
+        successRate: finished > 0 ? round(num(o.succeeded) / finished, 4) : null
+      },
+      act1MedianSeconds: secs(act(1)),
+      act1Runs: num(act(1)?.runs),
+      act2MedianSeconds: secs(act(2)),
+      act2Runs: num(act(2)?.runs),
+      recentFailures: failures.map((r) => ({
+        documentId: r.id,
+        filename: r.original_filename,
+        error: r.error ?? null,
+        at: iso(r.updated_at)
+      }))
+    };
+  }
+
+  /** Admin: the certified warranty library and how it grows. */
+  private async library() {
+    const [totals, monthly, byMake] = await Promise.all([
+      this.q(`
+        SELECT COUNT(*)::int AS certified,
+               COUNT(*) FILTER (WHERE processing_status = 'processing_complete')::int AS usable
+        FROM documents WHERE current_repository = 'certified'`),
+      this.q(`
+        WITH months AS (
+          SELECT generate_series(
+            date_trunc('month', NOW()) - INTERVAL '11 months', date_trunc('month', NOW()), INTERVAL '1 month'
+          ) AS m
+        ),
+        lib AS (
+          SELECT COALESCE(r.admin_approved_at, d.updated_at) AS at
+          FROM documents d
+          LEFT JOIN reviews r ON r.document_id = d.id
+          WHERE d.current_repository = 'certified'
+        )
+        SELECT to_char(months.m, 'YYYY-MM') AS month, COUNT(lib.at)::int AS added
+        FROM months
+        LEFT JOIN lib ON date_trunc('month', lib.at) = months.m
+        GROUP BY months.m
+        ORDER BY months.m`),
+      this.q(`
+        SELECT MIN(TRIM(make)) AS make, COUNT(*)::int AS count
+        FROM documents
+        WHERE current_repository = 'certified' AND COALESCE(TRIM(make), '') <> ''
+        GROUP BY LOWER(TRIM(make))
+        ORDER BY count DESC, make ASC
+        LIMIT 12`)
+    ]);
+    const certified = num(totals[0]?.certified);
+    const addedInWindow = monthly.reduce((s, r) => s + num(r.added), 0);
+    let running = certified - addedInWindow;
+    return {
+      certified,
+      usable: num(totals[0]?.usable),
+      byMonth: monthly.map((r) => {
+        running += num(r.added);
+        return { month: r.month, added: num(r.added), total: running };
+      }),
+      byMake: byMake.map((r) => ({ make: r.make, count: num(r.count) }))
     };
   }
 }

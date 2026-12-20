@@ -162,8 +162,6 @@ export class AppSettingsService {
     switch (definition.key) {
       case "OPENAI_API_KEY":
         return this.probe("https://api.openai.com/v1/models", value, "OpenAI");
-      case "VAPI_PRIVATE_KEY":
-        return this.probe("https://api.vapi.ai/assistant?limit=1", value, "Vapi");
       default:
         throw new BadRequestException(`No verification is implemented for ${definition.label}.`);
     }
