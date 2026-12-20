@@ -27,7 +27,8 @@ async function readPassword(): Promise<string> {
 
 async function main(): Promise<void> {
   const [email, role = "user", name] = process.argv.slice(2);
-  if (!email || !ROLES.has(role)) {
+  // A typo such as "admin@demo.com admin" in one quoted argument must not create a user.
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !ROLES.has(role)) {
     console.error("Usage: node dist/cli/set-password.js <email> [admin|reviewer|user] [name]");
     process.exit(2);
   }
