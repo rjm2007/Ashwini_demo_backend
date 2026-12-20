@@ -10,10 +10,11 @@ from sqlalchemy import text
 
 from ..config import settings
 from ..database import SessionLocal
-from ..services.chunking_service import chunk_pages, chunk_pages_flat, chunk_text
+from ..services.chunking_service import chunk_pages_flat, chunk_text
 from ..services.coverage_row_parser import parse_chunk_structured_meta
 from ..services.docling_structure_service import check_health, parse_structured
 from ..services.embedding_service import prepare_chunks_for_upsert
+from ..services.warranty_code_utils import extract_warranty_codes
 from ..services.event_emitter import finish_step, start_step
 from ..services.ocr_service import OcrService
 from ..services.cost_tracker import record_cost
@@ -25,6 +26,7 @@ from ..services.section_classifier import classify_sections
 from ..services.s3_service import S3Service
 from ..services.strategic_chunker import parse_vin_chassis_from_text
 from ..services.vehicle_fallback_service import run_vehicle_fallback
+from ..services.vehicle_values import clean_vehicle_text, clean_vehicle_year
 
 logger = logging.getLogger("pipeline")
 logger.setLevel(logging.INFO)
@@ -431,6 +433,10 @@ async def _run_schema_pipeline(
         elif years.get("from"):
             year_val = years.get("from")
 
+    make_val, model_val, year_val = (
+        clean_vehicle_text(make_val), clean_vehicle_text(model_val), clean_vehicle_year(year_val)
+    )
+
     from sqlalchemy import text as sqla_text
     with SessionLocal() as session:
         session.execute(
@@ -439,11 +445,13 @@ async def _run_schema_pipeline(
                 SET master_schema_json      = CAST(:schema AS jsonb),
                     completeness            = :comp,
                     required_fields_missing = :req,
-                    make                    = COALESCE(:make, make),
-                    model                   = COALESCE(:model, model),
-                    year                    = COALESCE(:year, year),
-                    metadata_json           = COALESCE(metadata_json, '{}'::jsonb)
-                                              || CAST(:meta AS jsonb),
+                    -- Act 2 runs after a human approved the metadata: reviewed values
+                    -- win, extraction only fills fields that are still empty.
+                    make                    = COALESCE(NULLIF(make, ''), :make),
+                    model                   = COALESCE(NULLIF(model, ''), :model),
+                    year                    = COALESCE(year, :year),
+                    metadata_json           = CAST(:meta AS jsonb)
+                                              || COALESCE(metadata_json, '{}'::jsonb),
                     updated_at              = NOW()
                 WHERE id = :id
             """),
@@ -481,12 +489,14 @@ async def _run_embedding_pipeline(
     with SessionLocal() as session:
         row = session.execute(
             text(
-                "SELECT make, model, year, warranty_type, country, metadata_json "
+                "SELECT make, model, year, warranty_type, country, metadata_json, "
+                "document_type, master_schema_json "
                 "FROM documents WHERE id = :id"
             ),
             {"id": document_id},
         ).first()
     metadata: dict = {}
+    master: dict = {}
     if row:
         metadata = {
             "make": row[0],
@@ -503,14 +513,9 @@ async def _run_embedding_pipeline(
                 metadata["chassisId"] = raw_meta["chassis_id"]
             if raw_meta.get("unit_number"):
                 metadata["unit_number"] = raw_meta["unit_number"]
-
-    doc_type_row = None
-    with SessionLocal() as session:
-        dt_row = session.execute(
-            text("SELECT document_type FROM documents WHERE id = :id"),
-            {"id": document_id},
-        ).first()
-        doc_type_row = dt_row[0] if dt_row else None
+        # row[6] (document_type) is not needed here
+        if isinstance(row[7], dict):
+            master = row[7]
 
     if not metadata.get("vin") and plain_text:
         parsed = parse_vin_chassis_from_text(plain_text)
@@ -519,14 +524,6 @@ async def _run_embedding_pipeline(
         if parsed.get("chassis_id"):
             metadata["chassisId"] = parsed["chassis_id"]
 
-    master: dict = {}
-    with SessionLocal() as session:
-        schema_row = session.execute(
-            text("SELECT master_schema_json FROM documents WHERE id = :id"),
-            {"id": document_id},
-        ).first()
-        if schema_row and isinstance(schema_row[0], dict):
-            master = schema_row[0]
 
     step = start_step(document_id, 2, "embedding", "chunk_generate", "Generating chunks")
     try:
@@ -542,6 +539,18 @@ async def _run_embedding_pipeline(
         else:
             flat = chunk_text(plain_text)
             source = "plain_text"
+
+        # Schema chunks only hold what extraction captured. Index the document's
+        # own text as well, so clauses the extractor missed (conditions, waiting
+        # periods, deductibles, claim steps) stay retrievable and citable.
+        if source in ("warranty_schema", "schema"):
+            text_chunks = chunk_pages_flat(pages_text) if pages_text else chunk_text(plain_text)
+            for chunk in text_chunks:
+                chunk["chunkSource"] = "pdf_text"
+                if not chunk.get("coverageCodes"):
+                    chunk["coverageCodes"] = extract_warranty_codes(chunk.get("chunkText") or "")
+            flat = flat + text_chunks
+            source = f"{source}+pdf_text"
 
         invoice_profile = (master.get("profiles", {}) or {}).get("repair_invoice", {})
         if invoice_profile.get("line_items") or invoice_profile.get("totals"):
@@ -614,57 +623,3 @@ async def _run_embedding_pipeline(
     except Exception as exc:
         finish_step(step, {"error": str(exc)[:300]}, status="failed")
         raise
-
-
-async def process_document(document_id: str, s3_path: str | None = None) -> None:
-    """Legacy entry point → Act 1 only when gate_heavy_on_certify is enabled."""
-    if settings.gate_heavy_on_certify:
-        await run_act1_parse(document_id, s3_path)
-    else:
-        await _legacy_process_document(document_id, s3_path)
-
-
-async def _legacy_process_document(document_id: str, s3_path: str | None = None) -> None:
-    """Full single-pass pipeline (pre-plan behavior) when gate is disabled."""
-    from ..services.extraction_service import ExtractionService
-
-    s3 = S3Service()
-    ocr = OcrService()
-    extractor = ExtractionService()
-    qdrant = QdrantService()
-
-    if not s3_path:
-        with SessionLocal() as session:
-            row = session.execute(text("SELECT s3_path FROM documents WHERE id = :id"), {"id": document_id}).first()
-            if not row:
-                return
-            s3_path = row[0]
-
-    try:
-        await _update_status(document_id, "ocr_in_progress")
-        ocr_result = ocr.run_ocr(s3_path)
-        plain_text = "\n".join(item["text"] for item in ocr_result.get("pages", []))
-        metadata = extractor.extract_metadata(plain_text)
-        ocr_pages = ocr_result.get("pages", [])
-        chunks = chunk_pages(ocr_pages, document_id=document_id) if ocr_pages else chunk_text(plain_text)
-        chunks = prepare_chunks_for_upsert(chunks, plain_text, enable_contextual=settings.enable_contextual_retrieval, enable_sparse=qdrant.hybrid)
-        enriched = []
-        for chunk in chunks:
-            item = dict(chunk)
-            item["repository"] = "pending_review"
-            item["documentId"] = document_id
-            enriched.append(item)
-        qdrant.upsert_chunks(document_id, enriched)
-        new_s3_path = f"pending-review/{document_id}/original.pdf"
-        await s3.move_object(s3_path, new_s3_path)
-        with SessionLocal() as session:
-            session.execute(
-                text(
-                    "UPDATE documents SET s3_path = :s3_path, processing_status = 'ready_for_review', "
-                    "current_repository = 'pending_review', updated_at = NOW() WHERE id = :id"
-                ),
-                {"s3_path": new_s3_path, "id": document_id},
-            )
-            session.commit()
-    except Exception as error:
-        await _update_status(document_id, "failed", error=str(error))

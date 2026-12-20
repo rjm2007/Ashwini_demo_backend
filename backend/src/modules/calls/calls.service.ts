@@ -4,7 +4,7 @@ import { Repository } from "typeorm";
 import { CallLogEntity, CallLogStatus } from "./entities/call-log.entity";
 import { UserRole } from "../../common/enums/user-role.enum";
 
-const AI_SERVICE_URL = process.env.AI_SERVICE_URL || "http://ai-service:8000";
+import { AI_TIMEOUT, aiFetch } from "../../common/ai/ai-service";
 
 @Injectable()
 export class CallsService {
@@ -105,11 +105,15 @@ export class CallsService {
 
   private async summarizeViaAiService(transcript: string, agentKey: string, agentName: string) {
     try {
-      const res = await fetch(`${AI_SERVICE_URL}/call/summarize`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ transcript, agentKey, agentName })
-      });
+      const res = await aiFetch(
+        "/call/summarize",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ transcript, agentKey, agentName })
+        },
+        AI_TIMEOUT.DEFAULT
+      );
       if (!res.ok) {
         throw new Error(`ai-service responded ${res.status}`);
       }

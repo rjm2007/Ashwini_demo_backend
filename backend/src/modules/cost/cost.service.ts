@@ -1,4 +1,5 @@
 import { Injectable, Logger } from "@nestjs/common";
+import { aiServiceUrl } from "../../common/ai/ai-service";
 
 const COST_FETCH_TIMEOUT_MS = 25000;
 
@@ -15,10 +16,6 @@ const COST_FETCH_TIMEOUT_MS = 25000;
 export class CostService {
   private readonly logger = new Logger(CostService.name);
 
-  private aiBase() {
-    return process.env.AI_SERVICE_URL || "http://ai-service:8000";
-  }
-
   private async fetchJson(path: string, fallback: Record<string, unknown>) {
     const controller = new AbortController();
     // Generous on purpose: the AI service's FIRST request after a restart takes
@@ -27,7 +24,7 @@ export class CostService {
     // start into a false "AI service unreachable" on the dashboard.
     const timeout = setTimeout(() => controller.abort(), COST_FETCH_TIMEOUT_MS);
     try {
-      const res = await fetch(`${this.aiBase()}${path}`, { signal: controller.signal });
+      const res = await fetch(aiServiceUrl(path), { signal: controller.signal });
       if (!res.ok) {
         this.logger.warn(`AI service returned ${res.status} for ${path}`);
         return { ...fallback, unavailable: true };

@@ -16,6 +16,7 @@ from sqlalchemy import text
 from ..config import settings
 from ..database import SessionLocal
 from ..services.llm_service import LlmService
+from .vehicle_values import clean_vehicle_text, clean_vehicle_year
 from ..services.schema_extraction_service import _clean_text, _merge_section_extracts
 from ..services.ocr_service import OcrService
 from ..services.strategic_chunker import parse_vin_chassis_from_text
@@ -369,9 +370,9 @@ def _persist(
             """),
             {
                 "partial": json.dumps(master),
-                "make": _fw_value(vehicle.get("make")),
-                "model": _fw_value(vehicle.get("model")),
-                "year": _fw_value(vehicle.get("model_year")),
+                "make": clean_vehicle_text(_fw_value(vehicle.get("make"))),
+                "model": clean_vehicle_text(_fw_value(vehicle.get("model"))),
+                "year": clean_vehicle_year(_fw_value(vehicle.get("model_year"))),
                 "meta": json.dumps(meta_patch),
                 "req": required_missing,
                 "id": document_id,

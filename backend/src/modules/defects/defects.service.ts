@@ -1,13 +1,33 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  GatewayTimeoutException,
+  Injectable,
+  Logger,
+  NotFoundException
+} from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
 import { DefectEntity } from "./entities/defect.entity";
 import { DefectMessageEntity, DefectMessageRole } from "./entities/defect-message.entity";
 import { DocumentEntity } from "../documents/entities/document.entity";
-import { DocumentRepository } from "../documents/entities/document-status.enum";
+import { DocumentRepository, ProcessingStatus } from "../documents/entities/document-status.enum";
 import { CreateDefectDto } from "./dto/create-defect.dto";
+import { AI_TIMEOUT, AI_TIMEOUT_MESSAGE, aiFetch, isTimeoutError } from "../../common/ai/ai-service";
 
-const AI_SERVICE_URL = process.env.AI_SERVICE_URL || "http://localhost:8000";
+/** How many earlier messages are sent to the AI service as conversation history. */
+const HISTORY_LIMIT = 12;
+
+export type AvailabilityStatus = "available" | "processing" | "pending_review" | "not_found";
+
+const AVAILABILITY_MESSAGES: Record<AvailabilityStatus, string> = {
+  available: "We have a warranty for this vehicle. You can create a defect now.",
+  processing:
+    "Your warranty has been approved and is still being processed. Try again in a few minutes.",
+  pending_review:
+    "A warranty for this vehicle has been uploaded and is waiting for our team to review it. You can create a defect once it is approved.",
+  not_found:
+    "We don't have a warranty for this vehicle yet. Upload your warranty document and our team will review it."
+};
 
 @Injectable()
 export class DefectsService {
@@ -31,13 +51,26 @@ export class DefectsService {
 
   /** One entry per UNIQUE Make+Model+Year, each carrying the list of specific
    *  vehicles (documents/VINs) behind it. The dropdown shows the group once;
-   *  a second selector only appears client-side when vehicles.length > 1. */
+   *  a second selector only appears client-side when vehicles.length > 1.
+   *  Only certified AND fully processed warranties are listed, and only light
+   *  columns are read (the VIN/chassis is pulled out of the JSON in SQL). */
   async listEligibleDocuments() {
-    const docs = await this.documentsRepo.find({
-      where: { currentRepository: DocumentRepository.CERTIFIED },
-      order: { uploadedAt: "DESC" }
-    });
-    const eligible = docs.filter((d) => d.make && d.model);
+    const rows: Array<Record<string, any>> = await this.documentsRepo.query(
+      `SELECT id, original_filename, make, model, year, warranty_type,
+              COALESCE(
+                NULLIF(metadata_json->>'vin', ''),
+                NULLIF(master_schema_json->'vehicle'->'vin'->>'value', ''),
+                NULLIF(metadata_json->>'chassis_id', ''),
+                NULLIF(master_schema_json->'vehicle'->'chassis_id'->>'value', '')
+              ) AS identifier
+         FROM documents
+        WHERE current_repository = $1
+          AND processing_status = $2
+          AND COALESCE(make, '') <> ''
+          AND COALESCE(model, '') <> ''
+        ORDER BY uploaded_at DESC`,
+      [DocumentRepository.CERTIFIED, ProcessingStatus.PROCESSING_COMPLETE]
+    );
 
     const groups = new Map<
       string,
@@ -54,29 +87,132 @@ export class DefectsService {
       }
     >();
 
-    for (const d of eligible) {
+    for (const d of rows) {
+      const year = d.year === null || d.year === undefined ? null : Number(d.year);
       const key = `${this.normalizeMakeForGrouping(d.make)}|${this.normalizeModelForGrouping(d.model)}|${
-        d.year ?? ""
+        year ?? ""
       }`;
-      const meta = (d.metadataJson as Record<string, any>) || {};
-      const schema = (d.masterSchemaJson as Record<string, any>) || {};
-      const vehicle = schema.vehicle || {};
-      const vin = meta.vin || vehicle.vin?.value || null;
-      const chassis = meta.chassis_id || vehicle.chassis_id?.value || null;
-      const identifier = vin || chassis || null;
-
       if (!groups.has(key)) {
-        groups.set(key, { make: d.make as string, model: d.model as string, year: d.year ?? null, vehicles: [] });
+        groups.set(key, { make: d.make, model: d.model, year, vehicles: [] });
       }
       groups.get(key)!.vehicles.push({
         documentId: d.id,
-        originalFilename: d.originalFilename,
-        warrantyType: d.warrantyType || "standard",
-        vinSuffix: identifier ? String(identifier).slice(-6) : null
+        originalFilename: d.original_filename,
+        warrantyType: d.warranty_type || "standard",
+        vinSuffix: d.identifier ? String(d.identifier).slice(-6) : null
       });
     }
 
     return Array.from(groups.values());
+  }
+
+  /**
+   * Tells a driver whether a warranty for their vehicle exists and is usable.
+   * Precedence: available (certified + processing_complete) > processing
+   * (certified, not yet complete) > pending_review > not_found.
+   */
+  async checkAvailability(make?: string, model?: string, year?: number, userId?: string) {
+    const myMake = this.normalizeMakeForGrouping(make);
+    const myModel = this.normalizeModelForGrouping(model);
+    if (!myMake) {
+      throw new BadRequestException("Please provide the vehicle make.");
+    }
+
+    const rows: Array<Record<string, any>> = await this.documentsRepo.query(
+      `SELECT id, original_filename, make, model, year, current_repository, processing_status
+         FROM documents
+        WHERE current_repository IN ($1, $2)
+          AND TRIM(regexp_replace(regexp_replace(LOWER(make), $3, '', 'g'), $4, ' ', 'g')) = $5
+        ORDER BY uploaded_at DESC`,
+      [DocumentRepository.CERTIFIED, DocumentRepository.PENDING_REVIEW, "\\ytruck\\y", "\\s+", myMake]
+    );
+
+    const modelMatches = (docModel: string | null) => {
+      if (!myModel) return true;
+      const other = this.normalizeModelForGrouping(docModel);
+      return !!other && (other.includes(myModel) || myModel.includes(other));
+    };
+    const toYear = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+
+    const matches = rows
+      .filter((r) => this.normalizeMakeForGrouping(r.make) === myMake && modelMatches(r.model))
+      .map((r) => ({
+        documentId: r.id as string,
+        filename: r.original_filename as string,
+        make: r.make as string | null,
+        model: r.model as string | null,
+        year: toYear(r.year),
+        repository: r.current_repository as string,
+        processingStatus: r.processing_status as string
+      }));
+
+    const yearOk = (y: number | null) => year === undefined || y === year;
+    const certified = matches.filter((m) => m.repository === DocumentRepository.CERTIFIED && yearOk(m.year));
+    const available = certified.filter((m) => m.processingStatus === ProcessingStatus.PROCESSING_COMPLETE);
+    // Act 2 failed: certified but never indexed. Not "processing" forever.
+    const failed = certified.filter((m) => m.processingStatus === ProcessingStatus.FAILED);
+    const processing = certified.filter(
+      (m) => m.processingStatus !== ProcessingStatus.PROCESSING_COMPLETE && m.processingStatus !== ProcessingStatus.FAILED
+    );
+    // A pending upload often has no year extracted yet, so a missing year still counts.
+    const pending = matches.filter(
+      (m) => m.repository === DocumentRepository.PENDING_REVIEW && (m.year === null || yearOk(m.year))
+    );
+
+    let status: AvailabilityStatus;
+    let docs: typeof matches;
+    let message: string | undefined;
+    if (available.length > 0) {
+      status = "available";
+      docs = available;
+    } else if (processing.length > 0) {
+      status = "processing";
+      docs = processing;
+    } else if (pending.length > 0) {
+      status = "pending_review";
+      docs = pending;
+    } else if (failed.length > 0) {
+      status = "processing";
+      docs = failed;
+      message =
+        "Your warranty was approved but could not be processed. Our team has been alerted; please contact support if this does not resolve soon.";
+    } else {
+      status = "not_found";
+      docs = [];
+      // The driver's own upload may still be being read (make not extracted yet),
+      // so it cannot match by make. Do not tell them to upload it again.
+      if (userId) {
+        const unread: Array<Record<string, any>> = await this.documentsRepo.query(
+          `SELECT id, original_filename FROM documents
+            WHERE uploaded_by = $1 AND current_repository = $2 AND make IS NULL
+              AND processing_status::text <> 'failed'
+              AND uploaded_at > NOW() - INTERVAL '30 days'
+            ORDER BY uploaded_at DESC LIMIT 5`,
+          [userId, DocumentRepository.PENDING_REVIEW]
+        );
+        if (unread.length > 0) {
+          status = "pending_review";
+          message =
+            "Your recent upload is still being read or waiting for review, so we can't match it to a vehicle yet. You don't need to upload it again.";
+          docs = unread.map((r) => ({
+            documentId: r.id, filename: r.original_filename, make: null, model: null, year: null,
+            repository: DocumentRepository.PENDING_REVIEW, processingStatus: ""
+          }));
+        }
+      }
+    }
+
+    return {
+      status,
+      message: message ?? AVAILABILITY_MESSAGES[status],
+      documents: docs.map(({ documentId, filename, make: mk, model: md, year: yr }) => ({
+        documentId,
+        filename,
+        make: mk,
+        model: md,
+        year: yr
+      }))
+    };
   }
 
   private async callAi(
@@ -85,24 +221,33 @@ export class DefectsService {
     context: Record<string, unknown>,
     conversationHistory: Array<{ role: string; content: string }>
   ): Promise<any> {
-    let httpResponse: Response | undefined;
+    let httpResponse: Response;
+    let text: string;
     try {
-      httpResponse = await fetch(`${AI_SERVICE_URL}/defect/answer`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, documentId, context, conversationHistory })
-      });
+      httpResponse = await aiFetch(
+        "/defect/answer",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question, documentId, context, conversationHistory })
+        },
+        AI_TIMEOUT.ANSWER
+      );
+      text = await httpResponse.text();
     } catch (err: any) {
+      if (err instanceof GatewayTimeoutException || isTimeoutError(err)) {
+        this.logger.error(`AI defect service timed out after ${AI_TIMEOUT.ANSWER}ms`);
+        throw new GatewayTimeoutException(AI_TIMEOUT_MESSAGE);
+      }
       this.logger.error(`AI defect service unreachable: ${err?.message ?? err}`);
       throw new BadRequestException("Could not reach the AI service. Please try again.");
     }
     if (!httpResponse.ok) {
-      const body = await httpResponse.text().catch(() => "");
-      this.logger.error(`AI defect service error status=${httpResponse.status} body=${body.slice(0, 300)}`);
+      this.logger.error(`AI defect service error status=${httpResponse.status} body=${text.slice(0, 300)}`);
       throw new BadRequestException(`AI service error (status ${httpResponse.status}).`);
     }
     try {
-      return JSON.parse(await httpResponse.text());
+      return JSON.parse(text);
     } catch {
       throw new BadRequestException("AI service returned an unreadable response.");
     }
@@ -110,12 +255,23 @@ export class DefectsService {
 
   /** Creates the defect AND immediately produces the first verdict — no second round-trip needed. */
   async create(createDto: CreateDefectDto, userId: string) {
-    const document = await this.documentsRepo.findOne({ where: { id: createDto.documentId } });
+    const document = await this.documentsRepo.findOne({
+      where: { id: createDto.documentId },
+      select: ["id", "make", "model", "year", "warrantyType", "currentRepository", "processingStatus"]
+    });
     if (!document) {
       throw new NotFoundException("Document not found");
     }
     if (document.currentRepository !== DocumentRepository.CERTIFIED) {
       throw new BadRequestException("Document must be certified before reporting a defect against it");
+    }
+    if (document.processingStatus === ProcessingStatus.FAILED) {
+      throw new BadRequestException(
+        "This warranty was approved but could not be processed, so it can't be used for defects yet. Please contact support."
+      );
+    }
+    if (document.processingStatus !== ProcessingStatus.PROCESSING_COMPLETE) {
+      throw new BadRequestException("This warranty is still being processed. Try again in a few minutes.");
     }
 
     const context = {
@@ -192,14 +348,21 @@ export class DefectsService {
       throw new NotFoundException(`Defect with id ${defectId} not found`);
     }
 
+    // History = the latest earlier turns, read BEFORE saving the new message:
+    // the new message is sent separately as `question`, so it must not also
+    // appear in the history.
+    const priorMessages = (
+      await this.messagesRepo.find({
+        where: { defectId },
+        order: { createdAt: "DESC" },
+        take: HISTORY_LIMIT
+      })
+    ).reverse();
+
     await this.messagesRepo.save(
       this.messagesRepo.create({ defectId, role: DefectMessageRole.USER, content })
     );
 
-    const priorMessages = await this.messagesRepo.find({
-      where: { defectId },
-      order: { createdAt: "ASC" }
-    });
     const conversationHistory = priorMessages.map((m) => ({
       role: String(m.role).toLowerCase(),
       content: m.content
@@ -236,22 +399,32 @@ export class DefectsService {
     // process (zero incoming logs on the ai-service side proved this).
     let res: Response;
     try {
-      res = await fetch(`${AI_SERVICE_URL}/voice/translate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          audioBase64: file.buffer.toString("base64"),
-          filename: file.originalname || "audio.webm",
-          mimeType: file.mimetype || "audio/webm",
-        }),
-      });
+      res = await aiFetch(
+        "/voice/translate",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            audioBase64: file.buffer.toString("base64"),
+            filename: file.originalname || "audio.webm",
+            mimeType: file.mimetype || "audio/webm"
+          })
+        },
+        AI_TIMEOUT.DEFAULT
+      );
     } catch (err: any) {
+      if (err instanceof GatewayTimeoutException) throw err;
       this.logger.error(`voice translate unreachable: ${err?.message ?? err}`);
       throw new BadRequestException("Could not reach the voice transcription service.");
     }
     if (!res.ok) {
       throw new BadRequestException(`Voice transcription failed (status ${res.status}).`);
     }
-    return res.json();
+    try {
+      return await res.json();
+    } catch (err: any) {
+      if (isTimeoutError(err)) throw new GatewayTimeoutException(AI_TIMEOUT_MESSAGE);
+      throw new BadRequestException("Voice transcription returned an unreadable response.");
+    }
   }
 }

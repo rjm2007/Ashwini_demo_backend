@@ -1,4 +1,8 @@
 import { Injectable, Logger, NotFoundException, UnauthorizedException } from "@nestjs/common";
+import { AI_TIMEOUT, AI_TIMEOUT_MESSAGE, aiServiceUrl, isTimeoutError } from "../../common/ai/ai-service";
+
+/** How many earlier messages are sent to the AI service as conversation history. */
+const HISTORY_LIMIT = 12;
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
 import { QuerySessionEntity } from "./entities/query-session.entity";
@@ -84,6 +88,17 @@ export class QueryService {
       where: { sessionId, role: QueryMessageRole.USER }
     });
 
+    // The LATEST earlier turns (newest first, then put back in order), read
+    // BEFORE saving the new message: the new message goes to the AI service
+    // as `question`, so it must not also appear in the history.
+    const history = (
+      await this.messageRepository.find({
+        where: { sessionId },
+        order: { createdAt: "DESC" },
+        take: HISTORY_LIMIT
+      })
+    ).reverse();
+
     const userMessage = this.messageRepository.create({
       sessionId,
       role: QueryMessageRole.USER,
@@ -91,19 +106,15 @@ export class QueryService {
     });
     await this.messageRepository.save(userMessage);
 
-    const history = await this.messageRepository.find({
-      where: { sessionId },
-      order: { createdAt: "ASC" },
-      take: 12
-    });
-
-    const aiUrl = `${process.env.AI_SERVICE_URL}/query/answer`;
+    const aiUrl = aiServiceUrl("/query/answer");
     this.logger.log(`sendMessage -> AI ${aiUrl} sessionId=${sessionId}`);
 
     let httpResponse: Response | undefined;
-    let networkError: any;
+    let timedOut = false;
+    let rawText = "";
     try {
       httpResponse = await fetch(aiUrl, {
+        signal: AbortSignal.timeout(AI_TIMEOUT.ANSWER),
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -114,17 +125,22 @@ export class QueryService {
           context: context || undefined
         })
       });
+      rawText = await httpResponse.text();
     } catch (err: any) {
-      networkError = err;
-      this.logger.error(`AI service unreachable url=${aiUrl} error=${err?.message ?? err}`);
+      if (isTimeoutError(err)) {
+        timedOut = true;
+        httpResponse = undefined;
+        this.logger.error(`AI service timed out after ${AI_TIMEOUT.ANSWER}ms url=${aiUrl}`);
+      } else {
+        httpResponse = undefined;
+        this.logger.error(`AI service unreachable url=${aiUrl} error=${err?.message ?? err}`);
+      }
     }
 
     let aiResponse: any = {};
-    let rawText = "";
     let status = 0;
     if (httpResponse) {
       status = httpResponse.status;
-      rawText = await httpResponse.text();
       if (httpResponse.ok) {
         try {
           aiResponse = JSON.parse(rawText);
@@ -146,6 +162,8 @@ export class QueryService {
     let assistantContent: string;
     if (aiResponse.answer) {
       assistantContent = aiResponse.answer;
+    } else if (timedOut) {
+      assistantContent = AI_TIMEOUT_MESSAGE;
     } else if (!httpResponse) {
       assistantContent = "Could not reach the AI service. Please try again in a moment.";
     } else if (!httpResponse.ok) {

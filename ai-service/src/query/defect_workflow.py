@@ -31,6 +31,12 @@ _DEFECT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_COVERAGE_Q_RE = re.compile(
+    r"\b(covered|cover|coverage|coverages|warrant(y|ies)|how long|limit|limits|deductible|"
+    r"excluded|exclusions?|eligible|reimburs\w*|what is|what are|is there|are there|does the)\b",
+    re.IGNORECASE,
+)
+
 # Words that signal the user is CONTINUING a previous defect question rather than starting a new one.
 _FOLLOWUP_RE = re.compile(
     r"\b(now|again|check|recheck|re-?check|covered|is it|are we|what about|filled|added|"
@@ -265,7 +271,7 @@ def answer_followup_question(
         "recent_conversation": history_text,
         "follow_up_question": question,
     })
-    out = llm.small_model_call(payload, _load_prompt("defect_followup.txt"), stage="defect_followup")
+    out = llm.small_model_call(payload, _load_prompt("defect_followup.txt"), stage="defect_followup", json_mode=True)
     j = _parse_json(out) or {}
     answer = j.get("answer") or "I don't have anything more to add on that — try asking about a specific coverage by name."
     answer = _strip_citation_urls(answer)
@@ -325,7 +331,12 @@ def route_specialized_query(
         if lookup:
             return lookup
             
-    if intent == "defect_report" or _looks_like_defect(question) or (classification.get("confidence", 1.0) < 0.6 and _DEFECT_RE.search(question or "")):
+    # Only a bare symptom report ("my engine is leaking oil") is redirected to the
+    # Defects tab. Questions about coverage, limits, deductibles or exclusions go to
+    # retrieval even when they name a part or the word "failure".
+    if _COVERAGE_Q_RE.search(question or ""):
+        return None
+    if intent == "defect_report" or (classification.get("confidence", 1.0) < 0.6 and _DEFECT_RE.search(question or "")):
         return {
             "responseType": "answer",
             "answer": "ℹ️ **Defect routing has moved.** To evaluate a specific defect against this warranty, please use the **Defects** tab in the sidebar.",
@@ -397,6 +408,11 @@ def _check_exclusions(interp, doc_exclusions):
     """Score the defect against exclusions. Wear/accident always strong even without an exclusions section."""
     results = []
     strong = False
+    # Extractors return exclusions as dicts ({title, page}) or as plain strings.
+    doc_exclusions = [
+        e if isinstance(e, dict) else {"title": str(e), "page": None}
+        for e in (doc_exclusions or []) if e
+    ]
     if interp.get("is_wear_or_consumable"):
         strong = True
         title = next((e.get("title") for e in (doc_exclusions or []) if "wear" in (e.get("title", "").lower())), "Normal Wear Items")

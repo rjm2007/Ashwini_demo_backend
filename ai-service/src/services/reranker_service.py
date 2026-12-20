@@ -34,13 +34,46 @@ def is_list_or_filter_question(question: str) -> bool:
     return False
 
 
-def _chunk_snippet(payload: dict, max_chars: int = 420) -> str:
+_STOP = frozenset(
+    "the a an of to in on for and or is are was be if i my me what which how does do this that "
+    "with by at from it any can will after before about".split()
+)
+
+
+def _query_terms(question: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9][a-z0-9,'/-]+", (question or "").lower()) if w not in _STOP and len(w) > 2}
+
+
+def _best_window(text: str, terms: set[str], max_chars: int) -> str:
+    """Return the max_chars window of text with the most query-term hits.
+
+    Long chunks often hold the answer far from their start (definitions, limits),
+    so a head-only snippet hides it from the reranker."""
+    if len(text) <= max_chars or not terms:
+        return text[:max_chars]
+    low = text.lower()
+    step = max(60, max_chars // 4)
+    best_start, best_score = 0, -1
+    for start in range(0, len(text) - max_chars + step, step):
+        window = low[start:start + max_chars]
+        score = sum(window.count(t) for t in terms)
+        if score > best_score:
+            best_start, best_score = start, score
+    snippet = text[best_start:best_start + max_chars]
+    return ("…" if best_start else "") + snippet
+
+
+def _chunk_snippet(payload: dict, question: str = "", max_chars: int = 600) -> str:
     text = payload.get("chunkText") or ""
     codes = payload.get("coverageCodes") or []
-    prefix = ""
+    blurb = (payload.get("contextBlurb") or "").strip()
+    parts = []
     if codes:
-        prefix = f"codes={','.join(str(c) for c in codes[:6])} | "
-    return prefix + text[:max_chars]
+        parts.append(f"codes={','.join(str(c) for c in codes[:6])}")
+    if blurb:
+        parts.append(f"about: {blurb[:240]}")
+    parts.append(_best_window(text, _query_terms(question), max_chars))
+    return " | ".join(parts)
 
 
 def boost_table_chunks(points: list, list_mode: bool) -> list:
@@ -103,7 +136,7 @@ def _openai_rerank(question: str, points: list, metadata: dict) -> list:
         page = payload.get("pageNumber", "?")
         ctype = payload.get("chunkType", "?")
         lines.append(
-            f"[{idx}] page={page} type={ctype}\n{_chunk_snippet(payload)}"
+            f"[{idx}] page={page} type={ctype}\n{_chunk_snippet(payload, question)}"
         )
 
     codes = metadata.get("warranty_codes") or []
@@ -121,6 +154,7 @@ def _openai_rerank(question: str, points: list, metadata: dict) -> list:
     raw = llm.small_model_call(
         prompt,
         "You rank warranty document chunks by relevance to the question. JSON only.",
+        json_mode=True,
     )
     payload = json.loads(raw)
     order = payload.get("order") or payload.get("ranking") or []

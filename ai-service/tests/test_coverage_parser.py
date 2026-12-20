@@ -117,3 +117,53 @@ def test_pipe_text_fallback():
     parsed = parse_coverage_codes_from_pipe_text(pipe)
     assert len(parsed) == 2
     assert v(parsed[0]["code"]) == "U06"
+
+
+def _cells(rows):
+    cells = []
+    for r, (code, desc) in enumerate(rows):
+        y = 100 + r * 20
+        if code:
+            cells.append({"text": code, "start_col_offset_idx": 0, "bbox": {"t": y, "b": y + 10}})
+        if desc:
+            cells.append({"text": desc, "start_col_offset_idx": 1, "bbox": {"t": y, "b": y + 10}})
+    return [{"data": {"table_cells": cells}, "prov": [{"page_no": 1}]}]
+
+
+def test_drifted_vda_rows_are_realigned():
+    """Scanned 1172 layout: descriptions sit one row above their codes."""
+    from src.services.coverage_table_parser import parse_coverage_codes_from_tables
+
+    rows = [
+        ("Coverage", "Description"),
+        ("TOW1", "Towing on warrantable chassis failures 3 months/5,000 miles - BREAKDOWN"),
+        ("", "JOB (DC10) TOWING on warrantable engine failures 24 months/250,000 miles"),
+        ("TOW2", "CLAIM JOB (DC10) TOWING on warrantable transmission failures: 24 months/250,000 miles -"),
+        ("TOW4", "BREAKDOWN CLAIM JOB (DC10) Frame & Crossmembers, 72 Months/750,000 Miles"),
+        ("U030", ""),
+        ("U050", "(DC10) Driveline: Bearings, Hangers and Drive Shafts 36 Months/350,000 Miles"),
+        ("", "WARRANTY CLAIM JOB Front Non-Drive Steering Axle: Axle Beam, Steering"),
+        ("U052", "Months/350,000 Miles - VEHICLE WARRANTY CLAIM JOB"),
+        ("U0551", "Rear Axle: Differential Carrier Assembly 36 Months/350,000 Miles"),
+    ]
+    got = {e["code"]["value"]: e["description"]["value"] for e in parse_coverage_codes_from_tables(_cells(rows))}
+    assert "engine" in got["TOW2"]
+    assert "transmission" in got["TOW4"]
+    assert got["U030"].startswith("Frame & Crossmembers")
+    assert got["U050"].startswith("Driveline")
+    assert got["U052"].startswith("Front Non-Drive Steering Axle") and "350,000" in got["U052"]
+    assert got["U0551"].startswith("Rear Axle")
+
+
+def test_clean_vda_rows_unchanged():
+    from src.services.coverage_table_parser import parse_coverage_codes_from_tables
+
+    rows = [
+        ("Coverage", "Description"),
+        ("U030", "Frame & Crossmembers, 72 Months/750,000 Miles - VEHICLE WARRANTY CLAIM JOB (DC10)"),
+        ("U065", "AMT Clutch, 36 Months/300,000 Miles - VEHICLE WARRANTY CLAIM JOB"),
+        ("", "continued text"),
+    ]
+    got = {e["code"]["value"]: e["description"]["value"] for e in parse_coverage_codes_from_tables(_cells(rows))}
+    assert got["U030"].startswith("Frame & Crossmembers")
+    assert got["U065"].endswith("continued text")

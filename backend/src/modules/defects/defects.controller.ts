@@ -1,4 +1,16 @@
-import { BadRequestException, Body, Controller, Get, Param, Post, Req, UploadedFile, UseGuards, UseInterceptors } from "@nestjs/common";
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Param,
+  Post,
+  Query,
+  Req,
+  UploadedFile,
+  UseGuards,
+  UseInterceptors
+} from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
 import { Request } from "express";
 import { Roles } from "../../common/decorators/roles.decorator";
@@ -18,6 +30,25 @@ export class DefectsController {
   @Roles(UserRole.ADMIN, UserRole.REVIEWER, UserRole.USER)
   async listEligibleDocuments() {
     return this.defectsService.listEligibleDocuments();
+  }
+
+  // Also before ":id". Tells a driver whether their vehicle's warranty is usable yet.
+  @Get("availability")
+  @Roles(UserRole.ADMIN, UserRole.REVIEWER, UserRole.USER)
+  async availability(
+    @Query("make") make?: string,
+    @Query("model") model?: string,
+    @Query("year") year?: string,
+    @Req() req?: Request & { user?: any }
+  ) {
+    let parsedYear: number | undefined;
+    if (year !== undefined && String(year).trim() !== "") {
+      parsedYear = Number(year);
+      if (!Number.isInteger(parsedYear) || parsedYear < 1900 || parsedYear > 2100) {
+        throw new BadRequestException("Year must be a 4-digit number.");
+      }
+    }
+    return this.defectsService.checkAvailability(make, model, parsedYear, req?.user?.userId);
   }
 
   @Post("voice-translate")

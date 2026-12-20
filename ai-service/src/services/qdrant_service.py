@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import threading
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
@@ -32,15 +33,65 @@ class QdrantService:
         "asset_category", "mileage_limit", "mileage_unit",
     }
 
+    # One client and one collection check per process. Previously every
+    # QdrantService() (several per question) opened a new client and made
+    # get_collections + get_collection round-trips.
+    _shared_client: QdrantClient | None = None
+    _shared_hybrid: bool | None = None
+    _init_lock = threading.Lock()
+
     def __init__(self) -> None:
-        api_key = settings.qdrant_api_key or None
-        self.client = QdrantClient(
-            url=settings.qdrant_url,
-            api_key=api_key,
-            check_compatibility=False,
-        )
+        cls = type(self)
         self.collection = settings.qdrant_collection
-        self.hybrid = self._ensure_collection()
+        if cls._shared_client is None or cls._shared_hybrid is None:
+            with cls._init_lock:
+                if cls._shared_client is None:
+                    cls._shared_client = QdrantClient(
+                        url=settings.qdrant_url,
+                        api_key=settings.qdrant_api_key or None,
+                        check_compatibility=False,
+                    )
+                self.client = cls._shared_client
+                if cls._shared_hybrid is None:
+                    cls._shared_hybrid = self._ensure_collection()
+                    self._ensure_payload_indexes()
+        self.client = cls._shared_client
+        self.hybrid = cls._shared_hybrid
+
+    _PAYLOAD_INDEXES = [
+        ("repository", PayloadSchemaType.KEYWORD),
+        ("documentId", PayloadSchemaType.KEYWORD),
+        ("make", PayloadSchemaType.KEYWORD),
+        ("model", PayloadSchemaType.KEYWORD),
+        ("year", PayloadSchemaType.INTEGER),
+        ("warrantyType", PayloadSchemaType.KEYWORD),
+        ("filename", PayloadSchemaType.KEYWORD),
+        ("chunkRole", PayloadSchemaType.KEYWORD),
+        ("sectionId", PayloadSchemaType.KEYWORD),
+        ("parentChunkId", PayloadSchemaType.KEYWORD),
+        ("vin", PayloadSchemaType.KEYWORD),
+        ("chassisId", PayloadSchemaType.KEYWORD),
+        ("coverage_id", PayloadSchemaType.KEYWORD),
+        ("coverage_type", PayloadSchemaType.KEYWORD),
+        ("system", PayloadSchemaType.KEYWORD),
+        ("subsystem", PayloadSchemaType.KEYWORD),
+        ("component_group", PayloadSchemaType.KEYWORD),
+        ("coverageCodes", PayloadSchemaType.KEYWORD),
+        ("chunkType", PayloadSchemaType.KEYWORD),
+        ("pageNumber", PayloadSchemaType.INTEGER),
+    ]
+
+    def _ensure_payload_indexes(self) -> None:
+        """Idempotent; also adds indexes introduced after a collection was created."""
+        for field_name, schema in self._PAYLOAD_INDEXES:
+            try:
+                self.client.create_payload_index(
+                    collection_name=self.collection,
+                    field_name=field_name,
+                    field_schema=schema,
+                )
+            except Exception:  # already exists, or not supported for this field
+                pass
 
     def _ensure_collection(self) -> bool:
         """Create hybrid collection if missing; detect legacy single-vector collections."""
@@ -56,33 +107,6 @@ class QdrantService:
                     "bm25_sparse": SparseVectorParams(modifier=Modifier.IDF),
                 },
             )
-            for field_name, schema in [
-                ("repository", PayloadSchemaType.KEYWORD),
-                ("documentId", PayloadSchemaType.KEYWORD),
-                ("make", PayloadSchemaType.KEYWORD),
-                ("model", PayloadSchemaType.KEYWORD),
-                ("year", PayloadSchemaType.INTEGER),
-                ("warrantyType", PayloadSchemaType.KEYWORD),
-                ("filename", PayloadSchemaType.KEYWORD),
-                ("chunkRole", PayloadSchemaType.KEYWORD),
-                ("sectionId", PayloadSchemaType.KEYWORD),
-                ("parentChunkId", PayloadSchemaType.KEYWORD),
-                ("vin", PayloadSchemaType.KEYWORD),
-                ("chassisId", PayloadSchemaType.KEYWORD),
-                ("coverage_id", PayloadSchemaType.KEYWORD),
-                ("coverage_type", PayloadSchemaType.KEYWORD),
-                ("system", PayloadSchemaType.KEYWORD),
-                ("subsystem", PayloadSchemaType.KEYWORD),
-                ("component_group", PayloadSchemaType.KEYWORD),
-            ]:
-                try:
-                    self.client.create_payload_index(
-                        collection_name=self.collection,
-                        field_name=field_name,
-                        field_schema=schema,
-                    )
-                except Exception:
-                    pass
             return True
 
         info = self.client.get_collection(self.collection)

@@ -24,7 +24,8 @@ export class DocumentsController {
   constructor(private readonly documentsService: DocumentsService) {}
 
   @Post("upload")
-  @Roles(UserRole.ADMIN)
+  // Every role may upload; uploads always land as pending_review and need human review.
+  @Roles(UserRole.ADMIN, UserRole.REVIEWER, UserRole.USER)
   @UseInterceptors(FileInterceptor("file"))
   async upload(@UploadedFile() file: Express.Multer.File, @Req() req: Request & { user?: any }) {
     // This function validates a PDF file and delegates upload flow.

@@ -52,13 +52,23 @@ INJECTION_REPLY = (
 
 
 def compute_confidence(result: dict) -> float:
-    factors = result.get("confidence_factors", {})
-    values = [
-        float(factors.get("evidence_strength", 0)),
-        float(factors.get("clause_clarity", 0)),
-        float(factors.get("metadata_match", 0)),
-    ]
-    return round(sum(values) / len(values), 2) if values else 0.0
+    """The model's calibrated overall_confidence; otherwise the weakest factor.
+
+    The old version averaged three factors and ignored both overall_confidence
+    and temporal_validity, so an expired-warranty answer could still score high.
+    """
+    def _num(value) -> float | None:
+        try:
+            return max(0.0, min(1.0, float(value)))
+        except (TypeError, ValueError):
+            return None
+
+    overall = _num(result.get("overall_confidence"))
+    if overall is not None:
+        return round(overall, 2)
+    factors = [_num(v) for v in (result.get("confidence_factors") or {}).values()]
+    factors = [f for f in factors if f is not None]
+    return round(min(factors), 2) if factors else 0.0
 
 
 def _is_simple_greeting(question: str) -> bool:
@@ -76,37 +86,30 @@ def _is_simple_greeting(question: str) -> bool:
     }
 
 
-def _load_document_type(document_id: str | None) -> str | None:
+def _load_pinned_document(document_id: str | None) -> dict:
+    """One read of the pinned document's columns used across the answer path."""
     if not document_id:
-        return None
+        return {}
     try:
         with SessionLocal() as session:
             row = session.execute(
-                text("SELECT document_type FROM documents WHERE id = :id"),
+                text("SELECT document_type, metadata_json, master_schema_json FROM documents WHERE id = :id"),
                 {"id": document_id},
             ).first()
-        return str(row[0]) if row and row[0] else None
     except Exception as exc:
-        logger.warning("Failed to load document_type for %s: %s", document_id, exc)
-        return None
-
-
-def _load_master_schema(document_id: str) -> dict | None:
-    """Load master_schema_json from DB for a specific document."""
-    try:
-        with SessionLocal() as session:
-            row = session.execute(
-                text("SELECT master_schema_json FROM documents WHERE id = :id"),
-                {"id": document_id},
-            ).first()
-        if row and row[0]:
-            schema = row[0] if isinstance(row[0], dict) else json.loads(row[0])
-            # Strip quality metadata to save tokens — the reasoner doesn't need it
-            schema.pop("quality", None)
-            return schema
-    except Exception as exc:
-        logger.warning("Failed to load master_schema for %s: %s", document_id, exc)
-    return None
+        logger.warning("Failed to load document %s: %s", document_id, exc)
+        return {}
+    if not row:
+        return {}
+    master = row[2] if isinstance(row[2], dict) else (json.loads(row[2]) if row[2] else None)
+    if isinstance(master, dict):
+        master = dict(master)
+        master.pop("quality", None)  # the reasoner does not need it; saves tokens
+    return {
+        "document_type": str(row[0]) if row[0] else None,
+        "metadata": row[1] if isinstance(row[1], dict) else {},
+        "master_schema": master or None,
+    }
 
 
 def _resolve_documents_from_question(question: str) -> list[str]:
@@ -216,7 +219,7 @@ def _attach_warranty_classification(schema_facts: list[dict], target_docs: list[
     try:
         with SessionLocal() as session:
             rows = session.execute(
-                text("SELECT id, warranty_type FROM documents WHERE id = ANY(:ids::uuid[])"),
+                text("SELECT id, warranty_type FROM documents WHERE id = ANY(CAST(:ids AS uuid[]))"),
                 {"ids": target_docs},
             ).fetchall()
         types_by_id = {str(r[0]): r[1] for r in rows}
@@ -229,7 +232,7 @@ def _attach_warranty_classification(schema_facts: list[dict], target_docs: list[
             fact["warranty_type"] = types_by_id[doc_id]
 
 
-async def answer_question(
+def answer_question(
     question: str,
     conversation_history: list[dict],
     document_id: str | None = None,
@@ -237,7 +240,8 @@ async def answer_question(
     session_id: str | None = None,
 ) -> dict:
     """Intent routing → metadata extraction → hybrid retrieval → large-model reasoning."""
-    scoped_doc_type = _load_document_type(document_id)
+    pinned = _load_pinned_document(document_id)
+    scoped_doc_type = pinned.get("document_type")
     ctx = dict(context or {})
     ctx["eligibility"] = merge_eligibility(session_id, ctx.get("eligibility") or {})
     # Backfill eligibility from the certified document (captured at certification) when the chat
@@ -245,20 +249,12 @@ async def answer_question(
     if document_id:
         elig = ctx.get("eligibility") or {}
         if not elig.get("purchase_date") or not elig.get("current_mileage"):
-            try:
-                with SessionLocal() as _s:
-                    _row = _s.execute(
-                        text("SELECT metadata_json FROM documents WHERE id = :id"),
-                        {"id": document_id},
-                    ).first()
-                _md = (_row[0] if _row and isinstance(_row[0], dict) else {}) or {}
-                if not elig.get("purchase_date") and _md.get("purchase_date"):
-                    elig["purchase_date"] = _md.get("purchase_date")
-                if not elig.get("current_mileage") and _md.get("current_mileage") is not None:
-                    elig["current_mileage"] = _md.get("current_mileage")
-                ctx["eligibility"] = elig
-            except Exception as _exc:
-                logger.warning("Eligibility backfill from document failed: %s", _exc)
+            _md = pinned.get("metadata") or {}
+            if not elig.get("purchase_date") and _md.get("purchase_date"):
+                elig["purchase_date"] = _md.get("purchase_date")
+            if not elig.get("current_mileage") and _md.get("current_mileage") is not None:
+                elig["current_mileage"] = _md.get("current_mileage")
+            ctx["eligibility"] = elig
 
     if _is_simple_greeting(question):
         return {
@@ -272,7 +268,8 @@ async def answer_question(
         }
 
     # Count / group-by / "all vehicles" → deterministic full-scan, not retrieval.
-    if is_aggregation_query(question):
+    # Cross-document scan only for global chat; a pinned document goes to retrieval.
+    if not document_id and is_aggregation_query(question):
         logger.info("Aggregation path engaged for question: %.80s", question)
         return aggregate(question)
 
@@ -280,7 +277,7 @@ async def answer_question(
     doc_context: dict | None = None
     master_schema: dict | None = None
     if document_id:
-        master_schema = _load_master_schema(document_id)
+        master_schema = pinned.get("master_schema")
         if master_schema:
             doc_context = {}
             asset = master_schema.get("asset_context") or {}

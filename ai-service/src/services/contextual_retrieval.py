@@ -1,12 +1,13 @@
 """Contextual Retrieval — LLM context blurb prepended before embedding."""
 
+import contextvars
 import logging
 
-from openai import OpenAI
 
 from ..config import settings
-from .cost_tracker import record_cost
-from .openai_compat import chat_create_kwargs
+from concurrent.futures import ThreadPoolExecutor
+
+from .llm_service import LlmService
 
 logger = logging.getLogger("contextual_retrieval")
 
@@ -28,9 +29,18 @@ Answer ONLY with the context (2-3 sentences). No preamble, no markdown."""
 
 
 class ContextualRetrieval:
+    """Prepends a short LLM-written context blurb to each chunk before embedding.
+
+    Calls run in parallel (they are independent), and go through LlmService so
+    cost is tracked and reasoning models get low effort. The previous version
+    ran one call at a time with a 150-token cap; on reasoning models that cap
+    is shared with hidden reasoning tokens, so blurbs often came back empty.
+    """
+
+    MAX_WORKERS = 8
+
     def __init__(self) -> None:
-        self.client = OpenAI(api_key=settings.openai_api_key)
-        self.model = settings.small_model
+        self.llm = LlmService()
 
     def generate_context(
         self,
@@ -38,38 +48,16 @@ class ContextualRetrieval:
         chunk_text: str,
         document_id: str | None = None,
     ) -> str:
-        doc_truncated = full_doc_text[:6000]
         try:
-            resp = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You generate short document context for search retrieval. Be concise and factual.",
-                    },
-                    {
-                        "role": "user",
-                        "content": CONTEXT_PROMPT.format(
-                            document_text=doc_truncated,
-                            chunk_text=chunk_text,
-                        ),
-                    },
-                ],
-                **chat_create_kwargs(self.model, 150),
-            )
-            content = (resp.choices[0].message.content or "").strip()
-            usage = getattr(resp, "usage", None)
-            if usage:
-                record_cost(
-                    stage="contextual_retrieval",
-                    provider="openai",
-                    model=self.model,
-                    document_id=document_id,
-                    input_tokens=getattr(usage, "prompt_tokens", None),
-                    output_tokens=getattr(usage, "completion_tokens", None),
-                )
-            return content
-        except Exception as error:
+            # The document comes first and is identical for every chunk, so the
+            # API's automatic prompt caching applies to it.
+            return self.llm.small_model_call(
+                CONTEXT_PROMPT.format(document_text=full_doc_text[:6000], chunk_text=chunk_text),
+                "You generate short document context for search retrieval. Be concise and factual.",
+                stage="contextual_retrieval",
+                document_id=document_id,
+            ).strip()
+        except Exception as error:  # pylint: disable=broad-except
             logger.warning("Context generation failed: %s", error)
             return ""
 
@@ -79,15 +67,23 @@ class ContextualRetrieval:
         chunks: list[dict],
         document_id: str | None = None,
     ) -> list[dict]:
-        logger.info("Contextualizing %d chunks with %s", len(chunks), self.model)
-        for i, chunk in enumerate(chunks):
-            context = self.generate_context(full_doc_text, chunk["chunkText"], document_id=document_id)
-            if context:
+        logger.info("Contextualizing %d chunks with %s", len(chunks), settings.small_model)
+        # Run each call in a copy of the caller's context, so per-request cost
+        # tracking (a ContextVar) also counts these calls made in pool threads.
+        parent = contextvars.copy_context()
+        with ThreadPoolExecutor(max_workers=self.MAX_WORKERS) as pool:
+            contexts = list(pool.map(
+                lambda c: parent.copy().run(self.generate_context, full_doc_text, c["chunkText"], document_id),
+                chunks,
+            ))
+        empty = 0
+        for chunk, context in zip(chunks, contexts):
+            if context and context != "{}":
                 chunk["contextualizedText"] = context + "\n\n" + chunk["chunkText"]
                 chunk["contextBlurb"] = context
             else:
+                empty += 1
                 chunk["contextualizedText"] = chunk["chunkText"]
                 chunk["contextBlurb"] = ""
-            if (i + 1) % 5 == 0 or (i + 1) == len(chunks):
-                logger.info("  Contextualized %d/%d", i + 1, len(chunks))
+        logger.info("Contextualized %d chunks (%d without context)", len(chunks), empty)
         return chunks

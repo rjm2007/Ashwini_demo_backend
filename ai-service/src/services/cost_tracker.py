@@ -10,7 +10,6 @@ from sqlalchemy import text
 
 from ..database import SessionLocal
 from .pricing import estimate_cost_usd
-from ..config import settings
 
 logger = logging.getLogger("cost_tracker")
 
@@ -59,7 +58,7 @@ def record_cost(
         unit_kind=unit_kind,
     )
 
-    # Accumulate into contextvar if active (and it's OpenAI to match LLM_PRICE_TABLE)
+    # Accumulate into the per-request total if one is active
     usage = _REQUEST_USAGE.get()
     if usage and provider == "openai":
         p_tokens = input_tokens or 0
@@ -68,12 +67,7 @@ def record_cost(
         usage.total_completion_tokens += c_tokens
         usage.calls += 1
         
-        rates = settings.LLM_PRICE_TABLE.get(model)
-        if rates:
-            usage.total_usd += (p_tokens / 1_000_000) * rates["prompt"]
-            usage.total_usd += (c_tokens / 1_000_000) * rates["completion"]
-        else:
-            usage.total_usd += usd
+        usage.total_usd += usd  # same rates as the stored cost_events row
     try:
         with SessionLocal() as session:
             session.execute(

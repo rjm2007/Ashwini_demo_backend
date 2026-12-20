@@ -1,0 +1,61 @@
+# Local demo only: S3 is replaced by MinIO so nothing touches real AWS.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+#
+# Never use this file on the server. Both AWS SDKs (JS v3, boto3) honour
+# AWS_ENDPOINT_URL_S3, so no application code changes are needed. MinIO serves
+# virtual-host style requests (bucket.minio:9000) via MINIO_DOMAIN plus a
+# network alias for the bucket name.
+services:
+  minio:
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z  # community MinIO fork; minio/minio is no longer on Docker Hub
+    container_name: warranty-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: localdemo
+      MINIO_ROOT_PASSWORD: localdemo-secret-key
+      MINIO_DOMAIN: minio
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      retries: 20
+    networks:
+      warranty-net:
+        aliases:
+          - warranty-platform-poc-fixyee.minio
+
+  minio-init:
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z
+    container_name: warranty-minio-init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["sh", "-c"]
+    command:
+      - mc alias set local http://minio:9000 localdemo localdemo-secret-key && mc mb --ignore-existing local/warranty-platform-poc-fixyee
+    networks:
+      - warranty-net
+
+  backend:
+    environment: &local_s3
+      AWS_ENDPOINT_URL_S3: http://minio:9000
+      AWS_ACCESS_KEY_ID: localdemo
+      AWS_SECRET_ACCESS_KEY: localdemo-secret-key
+      AWS_REGION: us-east-1
+      S3_BUCKET_NAME: warranty-platform-poc-fixyee
+      SQS_QUEUE_URL: ""
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+
+  ai-service:
+    environment: *local_s3
+
+volumes:
+  minio_data:

@@ -69,6 +69,14 @@ export class DocumentEntity {
     @Column({ name: 'document_sections_json', type: 'jsonb', default: () => "'[]'::jsonb" })
     documentSectionsJson?: Record<string, unknown>[];
 
+  /** SHA-256 (hex) of the uploaded PDF bytes; used to refuse exact re-uploads. */
+  @Column({ name: "file_sha256", type: "text", nullable: true })
+  fileSha256?: string | null;
+
+  /** Set when certification was refused because this duplicates a certified warranty. */
+  @Column({ name: "duplicate_of", type: "uuid", nullable: true })
+  duplicateOf?: string | null;
+
   @CreateDateColumn({ name: "uploaded_at" })
   uploadedAt!: Date;
 

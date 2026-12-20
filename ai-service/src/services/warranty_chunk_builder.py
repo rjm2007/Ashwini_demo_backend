@@ -43,6 +43,8 @@ def _period_text(period: dict) -> str:
         bits.append(f"{period['mileage_limit']} {unit}")
     elif period.get("mileage_unit") == "unlimited":
         bits.append("unlimited mileage")
+    if period.get("start_date") or period.get("end_date"):
+        bits.append(f"valid {period.get('start_date') or '?'} to {period.get('end_date') or '?'}")
     return " / ".join(b for b in bits if b)
 
 
@@ -162,6 +164,13 @@ def extract_coverage_facts(master: dict) -> list[dict]:
                 "subsystem": hierarchy.get("subsystem"),
                 "component_group": hierarchy.get("component_group"),
                 "component": hierarchy.get("component"),
+                "start_date": period.get("start_date"),
+                "end_date": period.get("end_date"),
+                "limit_of_liability": (row.get("limit_of_liability") or {}).get("amount")
+                if isinstance(row.get("limit_of_liability"), dict) else None,
+                "deductible": (row.get("deductible") or {}).get("amount")
+                if isinstance(row.get("deductible"), dict) else None,
+                "source_text": _clean((row.get("source_reference") or {}).get("text_reference"))[:200],
             }
         )
     return facts

@@ -16,15 +16,17 @@ class Settings(BaseSettings):
     qdrant_api_key: str = ""
     qdrant_collection: str = "warranty_chunks"
     openai_api_key: str = ""
-    small_model: str = "gpt-5.4-mini"
-    large_model: str = "gpt-5.5"
+    small_model: str = "gpt-6-luna"
+    large_model: str = "gpt-6.2-sol"
+    # reasoning_effort for gpt-5+/gpt-6 models ("" = model default).
+    # Small calls are classification/extraction: low effort is enough and much faster.
+    small_reasoning_effort: str = "low"
+    large_reasoning_effort: str = ""
+    openai_timeout_seconds: float = 90.0
     embedding_dims: int = 1536
     bm25_vocab_size: int = 262144
 
-    LLM_PRICE_TABLE: dict = {
-        "gpt-5.4-mini": {"prompt": 0.150, "completion": 0.600},
-        "gpt-5.5": {"prompt": 2.50, "completion": 10.00},
-    }
+    # Model prices live in services/pricing.py (single source of truth).
     enable_contextual_retrieval: bool = True
     enable_reranker: bool = True
     reranker_candidates: int = 20

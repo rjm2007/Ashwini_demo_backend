@@ -49,6 +49,7 @@ def extract_metadata_filters(question: str, conversation_history: list[dict] | N
     output = llm.small_model_call(
         f"{prompt}{history_block}\n\nUSER QUESTION: {question}",
         "Extract metadata filters. Return JSON only.",
+        json_mode=True,
     )
     try:
         payload = json.loads(output)
@@ -177,7 +178,9 @@ def qdrant_filters_from_metadata(metadata: dict) -> dict:
         filters["warrantyType"] = warranty_type
 
     # Document-scoped query: documentId overrides all other filters
-    if metadata.get("_document_id"):
-        filters["documentId"] = metadata["_document_id"]
+    # (callers use either key; the defect workflow passes "documentId")
+    doc_id = metadata.get("_document_id") or metadata.get("documentId")
+    if doc_id:
+        filters["documentId"] = doc_id
 
     return filters

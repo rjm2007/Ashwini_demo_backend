@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from openai import OpenAI
+from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue
+
+from .openai_client import get_openai_client
 from ..config import settings
 from ..query.metadata_filter import qdrant_filters_from_metadata
 from .coverage_row_parser import parse_chunk_structured_meta
@@ -55,31 +57,37 @@ def _code_fast_path_lookup(
     filters: dict,
     limit: int = 15,
 ) -> list:
-    """Scroll certified chunks matching coverage codes in payload."""
+    """Certified chunks whose coverageCodes payload contains one of the codes.
+
+    Filtered server-side on the indexed coverageCodes field. The old version
+    scrolled the first 200 points and matched in Python, so with a larger
+    corpus it silently missed codes beyond point 200.
+    """
     if not codes:
         return []
+    code_set = sorted({c.upper() for c in codes})
     base_filter = qdrant._build_filter(filters)
+    code_filter = Filter(
+        must=list(base_filter.must or [])
+        + [FieldCondition(key="coverageCodes", match=MatchAny(any=code_set))]
+    )
     try:
         points, _ = qdrant.client.scroll(
             collection_name=qdrant.collection,
-            scroll_filter=base_filter,
-            limit=200,
+            scroll_filter=code_filter,
+            limit=max(limit, 50),
             with_payload=True,
         )
     except Exception as exc:
         logger.warning("Code fast-path scroll failed: %s", exc)
         return []
-
-    code_set = {c.upper() for c in codes}
+    wanted = set(code_set)
     hits = []
     for pt in points:
-        payload = pt.payload or {}
-        payload_codes = {str(c).upper() for c in (payload.get("coverageCodes") or [])}
-        text = (payload.get("chunkText") or "").upper()
-        if payload_codes & code_set or any(c in text for c in code_set):
-            hits.append(wrap_scored_point(pt, 10.0 + len(payload_codes & code_set)))
+        payload_codes = {str(c).upper() for c in (pt.payload or {}).get("coverageCodes") or []}
+        hits.append(wrap_scored_point(pt, 10.0 + len(payload_codes & wanted)))
     hits.sort(key=lambda p: float(getattr(p, "score", 0) or 0), reverse=True)
-    logger.info("Code fast-path found %d hits for codes=%s", len(hits[:limit]), codes[:5])
+    logger.info("Code fast-path found %d hits for codes=%s", len(hits[:limit]), code_set[:5])
     return hits[:limit]
 
 
@@ -92,7 +100,7 @@ def _hybrid_fetch(
 ) -> list:
     qdrant = QdrantService()
     dense_query = (metadata.get("rewritten_query") or question).strip()
-    client = OpenAI(api_key=settings.openai_api_key)
+    client = get_openai_client()
     embedding = client.embeddings.create(
         model="text-embedding-3-small",
         input=[dense_query],
@@ -115,8 +123,14 @@ def _hybrid_fetch(
     return qdrant.legacy_search(embedding, filters, fetch_k)
 
 
+def _point_key(pt) -> str:
+    """Stable identity for a chunk across searches (object identity is not)."""
+    p = getattr(pt, "payload", None) or {}
+    return str(getattr(pt, "id", None) or p.get("chunkId") or p.get("chunk_id") or id(pt))
+
+
 def _table_neighbor_expansion(points: list, qdrant: QdrantService, filters: dict) -> list:
-    """Pull additional rows from same section/page as table hits."""
+    """Pull the other rows of the same table (same section, or same page) as table hits."""
     if not settings.enable_retrieval_quality:
         return points
     sections: set[str] = set()
@@ -126,48 +140,43 @@ def _table_neighbor_expansion(points: list, qdrant: QdrantService, filters: dict
         if p.get("chunkType") == "coverage_table":
             if p.get("sectionId"):
                 sections.add(p["sectionId"])
-            pages.add((p.get("documentId"), p.get("pageNumber")))
-
+            if p.get("documentId") and p.get("pageNumber") is not None:
+                pages.add((p["documentId"], p["pageNumber"]))
     if not sections and not pages:
         return points
-
+    neighbour_conditions: list = []
+    if sections:
+        neighbour_conditions.append(FieldCondition(key="sectionId", match=MatchAny(any=sorted(sections))))
+    for doc_id, page in pages:
+        neighbour_conditions.append(Filter(must=[
+            FieldCondition(key="documentId", match=MatchValue(value=doc_id)),
+            FieldCondition(key="pageNumber", match=MatchValue(value=page)),
+            FieldCondition(key="chunkType", match=MatchValue(value="coverage_table")),
+        ]))
+    base = qdrant._build_filter(filters)
     try:
-        all_pts, _ = qdrant.client.scroll(
+        neighbours, _ = qdrant.client.scroll(
             collection_name=qdrant.collection,
-            scroll_filter=qdrant._build_filter(filters),
+            scroll_filter=Filter(must=list(base.must or []), should=neighbour_conditions),
             limit=250,
             with_payload=True,
         )
     except Exception as exc:
         logger.warning("Table expansion scroll failed: %s", exc)
         return points
-
-    existing = {id(pt) for pt in points}
-    extra: list = []
-    for pt in all_pts:
-        if id(pt) in existing:
-            continue
-        p = pt.payload or {}
-        if p.get("sectionId") in sections or (
-            (p.get("documentId"), p.get("pageNumber")) in pages
-            and p.get("chunkType") == "coverage_table"
-        ):
-            extra.append(
-                wrap_scored_point(pt, float(getattr(pt, "score", 0) or 0) + 0.5)
-            )
-
+    existing = {_point_key(pt) for pt in points}
+    extra = [wrap_scored_point(pt, 0.0) for pt in neighbours if _point_key(pt) not in existing]
     if extra:
-        logger.info("Table expansion added %d neighboring rows", len(extra))
-    merged = list(points) + extra
-    merged.sort(key=lambda p: float(getattr(p, "score", 0) or 0), reverse=True)
-    return merged
+        logger.info("Table expansion added %d neighbouring rows", len(extra))
+    # Neighbours go after the real hits; the reranker decides their final order.
+    return list(points) + extra
 
 
 def _merge_point_lists(primary: list, secondary: list) -> list:
-    seen: set[int] = set()
+    seen: set[str] = set()
     out: list = []
     for pt in primary + secondary:
-        pid = id(pt)
+        pid = _point_key(pt)
         if pid in seen:
             continue
         seen.add(pid)
@@ -226,7 +235,10 @@ def retrieve_with_pipeline(
         # Enumeration questions need every row of a coverage table, not top-k.
         all_points = dedupe_search_results(all_points, max(top_k, 40), max_per_doc_page=40)
     else:
-        all_points = dedupe_search_results(all_points, top_k)
+        # Pinned to one document: allow more rows from the same page (a coverage
+        # table page can hold 20+ codes). Global search keeps diversity across docs.
+        per_page = 6 if filters.get("documentId") else 2
+        all_points = dedupe_search_results(all_points, top_k, max_per_doc_page=per_page)
 
     chunks = [{"score": item.score, "payload": item.payload} for item in all_points]
 

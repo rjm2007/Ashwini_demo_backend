@@ -37,6 +37,37 @@ def _fix_unbracketed_citations(answer: str, max_index: int) -> str:
     return _BARE_CITATION_RE.sub(_wrap, answer)
 
 
+def _format_coverage_fact(row: dict) -> str:
+    """One schema coverage row as a compact line for the reasoning prompt."""
+    limit_parts = []
+    if row.get("duration_text"):
+        limit_parts.append(str(row["duration_text"]))
+    else:
+        if row.get("duration_months") is not None:
+            limit_parts.append(f"{row['duration_months']} months")
+        if row.get("mileage_limit") is not None:
+            limit_parts.append(f"{row['mileage_limit']} {row.get('mileage_unit') or ''}".strip())
+    path = " > ".join(
+        str(row[k]) for k in ("system", "subsystem", "component_group", "component") if row.get(k)
+    )
+    parts = [f"{row.get('coverage_id')}: {row.get('coverage_name') or ''}".strip()]
+    if limit_parts:
+        parts.append(" / ".join(limit_parts))
+    if row.get("start_date") or row.get("end_date"):
+        parts.append(f"valid {row.get('start_date') or '?'} to {row.get('end_date') or '?'}")
+    if row.get("limit_of_liability") is not None:
+        parts.append(f"limit of liability ${row['limit_of_liability']}")
+    if row.get("deductible") is not None:
+        parts.append(f"deductible ${row['deductible']}")
+    if row.get("coverage_type"):
+        parts.append(str(row["coverage_type"]))
+    if path:
+        parts.append(path)
+    if row.get("source_text") and row.get("source_text") != row.get("coverage_name"):
+        parts.append(f'source: "{row["source_text"]}"')
+    return " | ".join(parts)
+
+
 def reason_over_evidence(
     question: str,
     history: list[dict],
@@ -86,21 +117,15 @@ def reason_over_evidence(
             lines.append(
                 f"## Vehicle: {fact.get('vehicle') or 'Unknown vehicle'} (doc {fact.get('documentId')}){wtype_label}"
             )
-            for code in fact.get("coverage_codes", []):
-                limit = " / ".join(
-                    part for part in (code.get("duration"), code.get("distance")) if part
-                )
-                period = f"{code.get('start_date') or '?'} to {code.get('end_date') or '?'}"
-                lines.append(
-                    f"- {code.get('code')}: {code.get('description', '')} | {limit} | {period}"
-                )
+            # Rows come from warranty_chunk_builder.extract_coverage_facts.
+            for row in fact.get("coverage_components") or []:
+                lines.append(f"- {_format_coverage_fact(row)}")
         facts_text = "\n".join(lines)
         if len(facts_text) > 8000:
             facts_text = facts_text[:8000] + "\n... (truncated)"
         schema_block = (
-            "\n\nSTRUCTURED COVERAGE FACTS (authoritative, extracted by the pipeline - "
-            "use this as the complete list of coverage codes and for list, compare, "
-            "count, and date questions; cite as schema-derived):\n"
+            "\n\nSTRUCTURED COVERAGE FACTS (authoritative and complete for these vehicles; "
+            "use for list, compare, count and date questions):\n"
             f"{facts_text}\n"
         )
 
@@ -111,7 +136,8 @@ def reason_over_evidence(
             f"Conversation:\n{formatted_history}\n\nQuestion:\n{question}\n\n"
             f"Evidence:\n{formatted_chunks}"
         ),
-        system_message="Reason only from provided evidence and structured coverage facts.",
+        system_message="Reason only from provided evidence and structured coverage facts. Reply with a JSON object.",
+        json_mode=True,
     )
     try:
         parsed = json.loads(response)

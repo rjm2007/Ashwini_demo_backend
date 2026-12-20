@@ -18,7 +18,10 @@ async def start_sqs_consumer_loop() -> None:
     )
     while True:
         try:
-            response = sqs.receive_message(
+            # boto3 is blocking: a 20s long-poll on the event loop froze every
+            # API request. Run it in a thread instead.
+            response = await asyncio.to_thread(
+                sqs.receive_message,
                 QueueUrl=settings.sqs_queue_url,
                 MaxNumberOfMessages=1,
                 WaitTimeSeconds=20,
@@ -30,11 +33,15 @@ async def start_sqs_consumer_loop() -> None:
             for message in messages:
                 body = json.loads(message["Body"])
                 stage = body.get("stage", "act1")
+                # The pipeline itself makes blocking calls; give it its own loop in a thread.
                 if stage == "act2":
-                    await run_act2_process(body["documentId"])
+                    await asyncio.to_thread(asyncio.run, run_act2_process(body["documentId"]))
                 else:
-                    await run_act1_parse(body["documentId"], body.get("s3Path"))
-                sqs.delete_message(
+                    await asyncio.to_thread(
+                        asyncio.run, run_act1_parse(body["documentId"], body.get("s3Path"))
+                    )
+                await asyncio.to_thread(
+                    sqs.delete_message,
                     QueueUrl=settings.sqs_queue_url,
                     ReceiptHandle=message["ReceiptHandle"],
                 )

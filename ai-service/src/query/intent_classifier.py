@@ -59,6 +59,7 @@ def classify_intent(
     output = llm.small_model_call(
         f"{prompt}{history_block}{scope_block}\n\nUSER QUESTION: {question}",
         "Classify intent. Return JSON only.",
+        json_mode=True,
     )
     try:
         payload = json.loads(output)

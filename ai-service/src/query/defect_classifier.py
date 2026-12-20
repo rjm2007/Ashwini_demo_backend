@@ -33,6 +33,7 @@ def classify_defect(
     raw = llm.small_model_call(
         f"Context: {context}\nDefect: {defect_text}",
         _PROMPT,
+        json_mode=True,
     )
     return _parse_json(raw)
 
@@ -55,6 +56,7 @@ def interpret_defect(reported_defect, asset, llm):
         json.dumps({"defect": reported_defect, "asset": asset or {}}),
         _load_prompt("defect_interpretation.txt"),
         stage="defect_interpret",
+        json_mode=True,
     )
     j = _parse_json(out)
     j.setdefault("interpreted_component", reported_defect)

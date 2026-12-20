@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -11,7 +12,8 @@ from ..query.query_orchestrator import answer_question
 from ..query.defect_workflow import answer_defect_thread
 from ..services.qdrant_service import QdrantService
 from ..workers.pipeline_orchestrator import run_act1_parse, run_act2_process
-from ..services.cost_tracker import record_cost, sum_document_cost, sum_session_cost
+from ..services.cost_tracker import sum_document_cost, sum_session_cost
+from ..services.summary_builder import build_summary_response
 
 logger = logging.getLogger(__name__)
 
@@ -44,20 +46,36 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+# Ingestion makes blocking calls (Docling, Textract, LLM) that can take minutes.
+# Run each job on its own event loop in a small worker pool so it never blocks
+# the API loop, and cap concurrency so a burst of uploads cannot exhaust memory.
+_INGEST_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ingest")
+
+
+def _run_in_pool(coro_fn, document_id: str) -> None:
+    def job() -> None:
+        try:
+            asyncio.run(coro_fn(document_id))
+        except Exception:  # pylint: disable=broad-except
+            logger.exception("ingestion job failed for %s", document_id)
+
+    _INGEST_POOL.submit(job)
+
+
 @router.post("/internal/parse/{document_id}")
 async def trigger_parse(document_id: str) -> dict:
-    asyncio.create_task(run_act1_parse(document_id))
+    _run_in_pool(run_act1_parse, document_id)
     return {"status": "started", "act": 1, "documentId": document_id}
 
 
 @router.post("/internal/process/{document_id}")
 async def trigger_process(document_id: str) -> dict:
-    asyncio.create_task(run_act2_process(document_id))
+    _run_in_pool(run_act2_process, document_id)
     return {"status": "started", "act": 2, "documentId": document_id}
 
 
 @router.get("/internal/summary/{document_id}")
-async def get_summary(document_id: str) -> dict:
+def get_summary(document_id: str) -> dict:
     """Return WARR-1172-shaped master schema with stats rollup."""
     with SessionLocal() as session:
         row = session.execute(
@@ -72,7 +90,7 @@ async def get_summary(document_id: str) -> dict:
 
 
 @router.get("/cost/document/{document_id}")
-async def get_document_cost(document_id: str) -> dict:
+def get_document_cost(document_id: str) -> dict:
     total = sum_document_cost(document_id)
     with SessionLocal() as session:
         rows = session.execute(
@@ -94,12 +112,12 @@ async def get_document_cost(document_id: str) -> dict:
 
 
 @router.get("/cost/session/{session_id}")
-async def get_session_cost(session_id: str) -> dict:
+def get_session_cost(session_id: str) -> dict:
     return {"sessionId": session_id, "totalUsd": sum_session_cost(session_id)}
 
 
 @router.get("/cost/daily")
-async def get_daily_cost() -> dict:
+def get_daily_cost() -> dict:
     """Spend summary for the dashboard.
 
     Returns today's total, the month to date, and the average cost of an
@@ -157,10 +175,12 @@ async def get_daily_cost() -> dict:
 
 
 @router.post("/query/answer")
-async def query_answer(payload: QueryRequest) -> dict[str, Any]:
+def query_answer(payload: QueryRequest) -> dict[str, Any]:
+    # Plain def: FastAPI runs it in a worker thread. The answer path makes several
+    # blocking LLM/DB calls; as async def it froze the event loop for every user.
     from ..services.cost_tracker import start_request, request_cost_summary
     start_request()
-    ans = await answer_question(
+    ans = answer_question(
         payload.question,
         payload.conversationHistory,
         payload.documentId,
@@ -172,7 +192,7 @@ async def query_answer(payload: QueryRequest) -> dict[str, Any]:
 
 
 @router.post("/defect/answer")
-async def defect_answer(payload: DefectAnswerRequest) -> dict[str, Any]:
+def defect_answer(payload: DefectAnswerRequest) -> dict[str, Any]:
     from ..services.cost_tracker import start_request, request_cost_summary
     start_request()
     ans = answer_defect_thread(
@@ -186,7 +206,7 @@ async def defect_answer(payload: DefectAnswerRequest) -> dict[str, Any]:
 
 
 @router.post("/internal/set-repository/{document_id}")
-async def set_repository(document_id: str, payload: SetRepositoryRequest) -> dict[str, Any]:
+def set_repository(document_id: str, payload: SetRepositoryRequest) -> dict[str, Any]:
     if payload.repository not in ALLOWED_REPOSITORIES:
         raise HTTPException(
             status_code=400,

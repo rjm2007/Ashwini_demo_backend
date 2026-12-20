@@ -2,6 +2,7 @@ import { ValidationPipe } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import { AppModule } from "./app.module";
 import { json } from "express";
+import { requireJwtSecret } from "./modules/auth/jwt-secret";
 
 /**
  * Browser origins allowed to call this API.
@@ -32,6 +33,9 @@ function resolveCorsOrigins(): string[] | true {
 
 async function bootstrap() {
   // This function starts the API server with global validation and CORS.
+  // Refuse to start without a strong JWT secret: an empty or short secret
+  // lets anyone forge a token for any role.
+  requireJwtSecret();
   const app = await NestFactory.create(AppModule);
   app.enableCors({ origin: resolveCorsOrigins(), credentials: true });
   app.use(json({ limit: "20mb" }));

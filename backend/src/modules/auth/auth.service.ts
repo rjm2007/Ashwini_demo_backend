@@ -5,6 +5,7 @@ import * as bcrypt from "bcrypt";
 import * as jwt from "jsonwebtoken";
 import { UserEntity } from "../../database/entities/user.entity";
 import { AuthPayload } from "./interfaces/auth-payload.interface";
+import { requireJwtSecret } from "./jwt-secret";
 
 @Injectable()
 export class AuthService {
@@ -21,28 +22,17 @@ export class AuthService {
     }
 
     const isValid = await bcrypt.compare(password, user.passwordHash);
-    const demoFallback = this.checkDemoFallback(email, password);
-    if (!isValid && !demoFallback) {
+    if (!isValid) {
       throw new UnauthorizedException("Invalid credentials");
     }
 
     const payload: AuthPayload = { userId: user.id, email: user.email, role: user.role };
     const expiresIn = (process.env.JWT_EXPIRY || "24h") as jwt.SignOptions["expiresIn"];
-    const token = jwt.sign(payload, process.env.JWT_SECRET || "", { expiresIn });
+    const token = jwt.sign(payload, requireJwtSecret(), { expiresIn });
 
     return {
       token,
       user: { id: user.id, email: user.email, name: user.name, role: user.role }
     };
-  }
-
-  private checkDemoFallback(email: string, password: string): boolean {
-    // This function allows seeded demo users to login even if hash is replaced during local setup.
-    const expected: Record<string, string> = {
-      "admin@demo.com": "admin123",
-      "reviewer@demo.com": "reviewer123",
-      "user@demo.com": "user123"
-    };
-    return expected[email] === password;
   }
 }

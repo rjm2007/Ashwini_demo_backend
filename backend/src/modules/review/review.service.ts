@@ -1,4 +1,11 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  GatewayTimeoutException,
+  Injectable,
+  Logger,
+  NotFoundException
+} from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { DataSource, In, Repository } from "typeorm";
 import { UserRole } from "../../common/enums/user-role.enum";
@@ -8,6 +15,13 @@ import { DocumentRepository, ProcessingStatus } from "../documents/entities/docu
 import { ReviewEntity, ReviewFinalStatus } from "./entities/review.entity";
 import { UpdateMetadataDto } from "./dto/update-metadata.dto";
 import { S3Service } from "../documents/s3.service";
+import {
+  AI_TIMEOUT,
+  AI_TIMEOUT_MESSAGE,
+  aiFetch,
+  aiServiceUrl,
+  isTimeoutError
+} from "../../common/ai/ai-service";
 
 @Injectable()
 export class ReviewService {
@@ -160,7 +174,11 @@ export class ReviewService {
 
   async reviewerApprove(documentId: string, userId: string, comment?: string) {
     this.logger.log(`reviewerApprove start documentId=${documentId} userId=${userId}`);
-    const review = await this.getOrCreateReview(documentId);
+    const document = await this.loadDocument(documentId);
+    // Refuse early: approving a duplicate would only fail later at certification.
+    await this.assertNotVehicleDuplicate(document, userId);
+
+    const review = await this.getOrCreateReview(documentId, document);
     review.reviewerId = userId;
     review.reviewerApprovedAt = new Date();
     review.reviewerComment = comment;
@@ -176,14 +194,12 @@ export class ReviewService {
   async adminApprove(documentId: string, userId: string, comment?: string) {
     this.logger.log(`adminApprove start documentId=${documentId} userId=${userId}`);
 
-    const docForGate = await this.documentsRepository.findOne({ where: { id: documentId } });
-    if (!docForGate) {
-      throw new NotFoundException("Document not found");
-    }
-    if (docForGate.requiredFieldsMissing) {
-      const hasMake = !!docForGate.make;
-      const hasModel = !!docForGate.model;
-      const isCoverageTable = docForGate.documentType === "coverage_code_table";
+    // Loaded once and reused for every step below.
+    const document = await this.loadDocument(documentId);
+    if (document.requiredFieldsMissing) {
+      const hasMake = !!document.make;
+      const hasModel = !!document.model;
+      const isCoverageTable = document.documentType === "coverage_code_table";
       const hasIdentifiers = hasMake && (isCoverageTable || hasModel);
       if (!hasIdentifiers) {
         throw new BadRequestException(
@@ -194,8 +210,7 @@ export class ReviewService {
       }
     }
 
-    const review = await this.getOrCreateReview(documentId);
-    const document = await this.documentsService.getDocument(documentId);
+    const review = await this.getOrCreateReview(documentId, document);
     const canCertifyDirect =
       document.processingStatus === ProcessingStatus.AWAITING_CERTIFICATION;
     if (
@@ -204,6 +219,11 @@ export class ReviewService {
     ) {
       throw new BadRequestException("Document must be reviewer approved first");
     }
+
+    // Duplicate vehicle check BEFORE any S3 move or state change.
+    await this.assertNotVehicleDuplicate(document, userId);
+    const warrantyType = await this.determineWarrantyType(document);
+
     const toKey = `certified/${document.country || "unknown"}/${document.make || "unknown"}/${document.model || "unknown"}/${document.year || "unknown"}/${documentId}/original.pdf`;
     this.logger.log(`adminApprove moving s3 ${document.s3Path} -> ${toKey}`);
 
@@ -229,14 +249,14 @@ export class ReviewService {
     }
     Object.assign(document, {
       s3Path: toKey,
-      currentRepository: DocumentRepository.CERTIFIED
+      currentRepository: DocumentRepository.CERTIFIED,
+      warrantyType,
+      duplicateOf: null
     });
     await this.documentsService.saveDocument(document);
-    this.logger.log(`adminApprove documents row updated to certified documentId=${documentId}`);
-
-    const warrantyType = await this.determineWarrantyType(docForGate);
-    await this.documentsRepository.update(documentId, { warrantyType });
-    this.logger.log(`adminApprove warrantyType=${warrantyType} documentId=${documentId}`);
+    this.logger.log(
+      `adminApprove documents row updated to certified documentId=${documentId} warrantyType=${warrantyType}`
+    );
 
     review.adminId = userId;
     review.adminApprovedAt = new Date();
@@ -253,22 +273,19 @@ export class ReviewService {
       );
     }
 
-    const aiUrl = process.env.AI_SERVICE_URL;
-    if (aiUrl) {
-      const processUrl = `${aiUrl.replace(/\/$/, "")}/internal/process/${documentId}`;
-      this.logger.log(`adminApprove triggering Act 2 -> ${processUrl}`);
-      fetch(processUrl, { method: "POST" })
-        .then((res) => {
-          if (!res.ok) {
-            this.logger.warn(`Act 2 trigger returned ${res.status} for ${documentId}`);
-          } else {
-            this.logger.log(`Act 2 trigger accepted for ${documentId}`);
-          }
-        })
-        .catch((err) =>
-          this.logger.error(`Act 2 trigger failed for ${documentId}: ${err?.message ?? err}`)
-        );
-    }
+    const processPath = `/internal/process/${documentId}`;
+    this.logger.log(`adminApprove triggering Act 2 -> ${aiServiceUrl(processPath)}`);
+    aiFetch(processPath, { method: "POST" }, AI_TIMEOUT.TRIGGER)
+      .then((res) => {
+        if (!res.ok) {
+          this.logger.warn(`Act 2 trigger returned ${res.status} for ${documentId}`);
+        } else {
+          this.logger.log(`Act 2 trigger accepted for ${documentId}`);
+        }
+      })
+      .catch((err) =>
+        this.logger.error(`Act 2 trigger failed for ${documentId}: ${err?.message ?? err}`)
+      );
 
     this.logger.log(`adminApprove done documentId=${documentId}`);
     return saved;
@@ -276,8 +293,8 @@ export class ReviewService {
 
   async reject(documentId: string, userId: string, reason: string) {
     this.logger.log(`reject start documentId=${documentId} userId=${userId}`);
-    const review = await this.getOrCreateReview(documentId);
-    const document = await this.documentsService.getDocument(documentId);
+    const document = await this.loadDocument(documentId);
+    const review = await this.getOrCreateReview(documentId, document);
     const toKey = `rejected-archive/${documentId}/original.pdf`;
     this.logger.log(`reject moving s3 ${document.s3Path} -> ${toKey}`);
     await this.s3Service.moveObject(document.s3Path, toKey);
@@ -327,28 +344,39 @@ export class ReviewService {
     // Calls the AI service so that every Qdrant chunk for this document
     // gets its `repository` payload flipped. Without this step, certified
     // documents would never become visible to chat search.
-    const baseUrl = process.env.AI_SERVICE_URL;
-    if (!baseUrl) {
-      this.logger.error("AI_SERVICE_URL is not set, cannot update Qdrant repository tag");
-      throw new Error("AI_SERVICE_URL is not configured");
-    }
-    const url = `${baseUrl}/internal/set-repository/${documentId}`;
-    this.logger.log(`Qdrant flip request -> ${url} repository=${repository}`);
+    const path = `/internal/set-repository/${documentId}`;
+    this.logger.log(`Qdrant flip request -> ${aiServiceUrl(path)} repository=${repository}`);
     let response: Response;
+    let text: string;
     try {
-      response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repository })
-      });
+      response = await aiFetch(
+        path,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ repository })
+        },
+        AI_TIMEOUT.SET_REPOSITORY
+      );
+      text = await response.text();
     } catch (err: any) {
+      if (err instanceof GatewayTimeoutException || isTimeoutError(err)) {
+        this.logger.error(`Qdrant flip timed out documentId=${documentId} repository=${repository}`);
+        throw new GatewayTimeoutException(AI_TIMEOUT_MESSAGE);
+      }
       this.logger.error(
         `Qdrant flip network error documentId=${documentId} repository=${repository} error=${err?.message ?? err}`
       );
       throw new Error(`Failed to reach AI service: ${err?.message ?? err}`);
     }
 
-    const text = await response.text();
+    if (response.status === 404) {
+      // Vectors are only written in Act 2 (after certification), so a document that is
+      // still in review has nothing to relabel. Act 2 writes chunks with the current
+      // repository, so skipping here loses nothing.
+      this.logger.log(`Qdrant flip skipped (no chunks yet) documentId=${documentId} repository=${repository}`);
+      return;
+    }
     if (!response.ok) {
       this.logger.error(
         `Qdrant flip failed documentId=${documentId} repository=${repository} status=${response.status} body=${text}`
@@ -360,11 +388,18 @@ export class ReviewService {
     );
   }
 
-  private async getOrCreateReview(documentId: string): Promise<ReviewEntity> {
-    // This function returns existing review row or creates a new one.
-    const document = await this.documentsService.getDocument(documentId).catch(() => null);
+  private async loadDocument(documentId: string): Promise<DocumentEntity> {
+    const document = await this.documentsRepository.findOne({ where: { id: documentId } });
     if (!document) {
       throw new NotFoundException("Document not found");
+    }
+    return document;
+  }
+
+  private async getOrCreateReview(documentId: string, document?: DocumentEntity): Promise<ReviewEntity> {
+    // This function returns existing review row or creates a new one.
+    if (!document) {
+      await this.loadDocument(documentId);
     }
     const existing = await this.reviewRepository.findOne({ where: { documentId } });
     if (existing) {
@@ -373,6 +408,7 @@ export class ReviewService {
     const created = this.reviewRepository.create({ documentId, finalStatus: ReviewFinalStatus.IN_REVIEW });
     return this.reviewRepository.save(created);
   }
+
   private normalizeMake(make?: string | null): string {
     return (make || "")
       .trim()
@@ -383,11 +419,12 @@ export class ReviewService {
   }
 
   private normalizeModel(model?: string | null): string {
-    return (model || "").trim().toLowerCase().replace(/\s+/g, "");
+    // "VNL 64T", "vnl-64t" and "VNL64T" are the same model; partial matches are not.
+    return (model || "").trim().toLowerCase().replace(/[\s\-_.]+/g, "");
   }
 
   /** VIN if present anywhere we know to look, else chassis ID, else null. */
-  private extractIdentifier(doc: DocumentEntity): string | null {
+  private extractIdentifier(doc: Pick<DocumentEntity, "metadataJson" | "masterSchemaJson">): string | null {
     const meta = (doc.metadataJson as Record<string, any>) || {};
     const schema = (doc.masterSchemaJson as Record<string, any>) || {};
     const vehicle = schema.vehicle || {};
@@ -398,6 +435,81 @@ export class ReviewService {
   }
 
   /**
+   * Certified documents (other than `doc`) for the same normalized Make +
+   * Model + Year. Filtering by year and normalized make happens in SQL, so
+   * only a handful of light rows are loaded — never every certified document.
+   */
+  private async findCertifiedSameVehicle(doc: DocumentEntity): Promise<VehicleCandidate[]> {
+    const myMake = this.normalizeMake(doc.make);
+    const myModel = this.normalizeModel(doc.model);
+    if (!myMake || !myModel) return [];
+    const rows: Array<Record<string, any>> = await this.dataSource.query(
+      `SELECT id, original_filename, make, model, year, metadata_json, master_schema_json
+         FROM documents
+        WHERE current_repository = 'certified'
+          AND id <> $1
+          AND year IS NOT DISTINCT FROM $2::int
+          AND TRIM(regexp_replace(regexp_replace(LOWER(make), $4, '', 'g'), $5, ' ', 'g')) = $3
+        ORDER BY uploaded_at ASC`,
+      [doc.id, doc.year ?? null, myMake, "\\ytruck\\y", "\\s+"]
+    );
+    return rows
+      .map((r) => ({
+        id: r.id as string,
+        originalFilename: r.original_filename as string,
+        make: r.make as string | null,
+        model: r.model as string | null,
+        year: r.year === null || r.year === undefined ? null : Number(r.year),
+        metadataJson: r.metadata_json ?? undefined,
+        masterSchemaJson: r.master_schema_json ?? undefined
+      }))
+      .filter(
+        (c) =>
+          this.normalizeMake(c.make) === myMake && this.normalizeModel(c.model) === myModel
+      );
+  }
+
+  /**
+   * A warranty is a duplicate when a CERTIFIED one already exists for the same
+   * Make + Model + Year and this document has no VIN/chassis identifier, or the
+   * same identifier as that one. A different identifier is allowed (it becomes
+   * a non_standard, VIN-specific warranty via determineWarrantyType).
+   * Throws 409 and records the attempt.
+   */
+  private async assertNotVehicleDuplicate(doc: DocumentEntity, userId?: string): Promise<void> {
+    if (!doc.make || !doc.model || doc.year === null || doc.year === undefined) return;
+    const candidates = await this.findCertifiedSameVehicle(doc);
+    if (candidates.length === 0) return;
+    const myId = this.extractIdentifier(doc);
+    const existing = candidates.find((c) => !myId || this.extractIdentifier(c) === myId);
+    if (!existing) return;
+
+    this.logger.warn(
+      `vehicle duplicate blocked documentId=${doc.id} existingId=${existing.id} make=${doc.make} model=${doc.model} year=${doc.year}`
+    );
+    await this.documentsRepository.update(doc.id, { duplicateOf: existing.id });
+    await this.documentsService.recordDuplicateEvent({
+      kind: "vehicle",
+      attemptedFilename: doc.originalFilename,
+      existingDocumentId: existing.id,
+      userId: userId || null,
+      documentId: doc.id
+    });
+    throw new ConflictException({
+      statusCode: 409,
+      message: `A certified warranty for ${existing.make || doc.make} ${existing.model || doc.model} ${doc.year} already exists.`,
+      duplicateOf: {
+        documentId: existing.id,
+        filename: existing.originalFilename,
+        make: existing.make,
+        model: existing.model,
+        year: existing.year,
+        status: DocumentRepository.CERTIFIED
+      }
+    });
+  }
+
+  /**
    * Standard = first certified document for this Make+Model+Year.
    * Non-Standard = another certified document already exists for the same Make+Model+Year
    * with a different (or missing-on-either-side) VIN/Chassis — a VIN-specific extended
@@ -405,19 +517,9 @@ export class ReviewService {
    */
   async determineWarrantyType(doc: DocumentEntity): Promise<"standard" | "non_standard"> {
     if (!doc.make || !doc.model) return "standard";
-    const candidates = await this.documentsRepository.find({
-      where: { currentRepository: DocumentRepository.CERTIFIED },
-    });
-    const myMake = this.normalizeMake(doc.make);
-    const myModel = this.normalizeModel(doc.model);
+    const candidates = await this.findCertifiedSameVehicle(doc);
     const myId = this.extractIdentifier(doc);
-
     for (const other of candidates) {
-      if (other.id === doc.id) continue;
-      if (this.normalizeMake(other.make) !== myMake) continue;
-      if (this.normalizeModel(other.model) !== myModel) continue;
-      if (String(other.year || "") !== String(doc.year || "")) continue;
-
       const otherId = this.extractIdentifier(other);
       if (!myId || !otherId || myId !== otherId) {
         return "non_standard";
@@ -425,4 +527,14 @@ export class ReviewService {
     }
     return "standard";
   }
+}
+
+interface VehicleCandidate {
+  id: string;
+  originalFilename: string;
+  make: string | null;
+  model: string | null;
+  year: number | null;
+  metadataJson?: Record<string, unknown>;
+  masterSchemaJson?: Record<string, unknown>;
 }

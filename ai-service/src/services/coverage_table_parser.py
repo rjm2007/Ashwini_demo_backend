@@ -301,6 +301,36 @@ def _identify_columns(grid: dict[int, dict[int, str]]) -> dict[str, int | None]:
     return cols
 
 
+# Scanned VDA tables wrap "... - VEHICLE WARRANTY CLAIM JOB (DC10)" onto the next
+# row. When OCR rows drift, a description cell starts with that leftover tail and
+# its own text belongs to the NEXT code row. These helpers detect and undo that.
+_TAIL_PREFIX_RE = re.compile(
+    r"^\s*-?\s*(?:(?:(?:BREAKDOWN|VEHICLE|VEH|WARRANTY|CLAIM)\s+)*JOB\b\s*(?:\(D?C\d+\)?)?|\(D?C\d+\))\s*",
+    re.IGNORECASE,
+)
+_CONTINUATION_RE = re.compile(r"^\s*(?:\d|[a-z]|(?i:months?|mo|miles?|mi|km)\b)")
+
+
+def _fold(text: str) -> str:
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+
+
+def _strip_tail_prefix(desc: str) -> tuple[str, bool]:
+    """Remove a leading wrapped tail. Returns (remainder, was_stripped)."""
+    folded = _fold(desc or "")
+    m = _TAIL_PREFIX_RE.match(folded)
+    if not m or m.end() == 0:
+        return (desc or "").strip(), False
+    # folding keeps one char per base letter for these scripts, so offsets match
+    return folded[m.end():].strip(), True
+
+
+def _starts_new_description(text: str) -> bool:
+    t = (text or "").strip()
+    return bool(t) and t[0].isupper() and not _CONTINUATION_RE.match(t)
+
+
 def parse_coverage_codes_from_tables(tables: list[dict]) -> list[dict]:
     """Parse Docling table cell grids into coverage-code field-wrapper entries."""
     out: list[dict] = []
@@ -322,6 +352,7 @@ def parse_coverage_codes_from_tables(tables: list[dict]) -> list[dict]:
         end_col = cols["end"]
 
         last_entry: dict | None = None
+        pending: str | None = None   # description that belongs to the next code row (drift)
         for row_idx in sorted(grid):
             row = grid[row_idx]
             code_raw = (row.get(code_col) or "").strip()
@@ -331,10 +362,29 @@ def parse_coverage_codes_from_tables(tables: list[dict]) -> list[dict]:
             if codes:
                 start_raw = (row.get(start_col) or "").strip() if start_col is not None else ""
                 end_raw = (row.get(end_col) or "").strip() if end_col is not None else ""
+                rest, stripped = _strip_tail_prefix(desc_raw)
+                if pending is not None:
+                    if not rest:
+                        own, pending = pending, None
+                    elif not _starts_new_description(rest):
+                        own, pending = f"{pending} {rest}".strip(), None
+                    else:
+                        own, pending = pending, rest
+                else:
+                    own = rest if stripped else desc_raw
                 for code in codes:
-                    entry = _make_entry(code, desc_raw, start_raw, end_raw, page=page)
+                    entry = _make_entry(code, own, start_raw, end_raw, page=page)
                     out.append(entry)
                     last_entry = entry
+            elif not code_raw and desc_raw and pending is not None:
+                pending = f"{pending} {desc_raw}".strip()
+            elif not code_raw and desc_raw and last_entry is not None and (
+                (lambda r: r[1] and _starts_new_description(r[0])
+                 and bool((last_entry.get("duration") or {}).get("value")))(_strip_tail_prefix(desc_raw))
+            ):
+                # Code-less row that starts a new coverage after a wrapped tail:
+                # the codes below are shifted down by one row from here on.
+                pending = _strip_tail_prefix(desc_raw)[0]
             elif not code_raw and desc_raw and last_entry is not None:
                 prev = last_entry["description"]
                 prev_val = (prev.get("value") or "") if isinstance(prev, dict) else ""

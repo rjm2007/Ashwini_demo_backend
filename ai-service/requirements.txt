@@ -1,18 +1,21 @@
-fastapi
-uvicorn
-boto3
-psycopg2-binary
-sqlalchemy
-qdrant-client
-openai
-pypdf
-python-dotenv
-pydantic
-pydantic-settings
-tiktoken
-httpx
-requests
-pymupdf>=1.24.0
-jsonschema>=4.22.0
-python-dateutil
-python-multipart
+# Pinned to the versions verified on the local demo (2026-12-20). Unpinned
+# requirements let a rebuild pull SQLAlchemy 2.1, whose default Postgres driver
+# change crashed the service. Upgrade deliberately, then re-test.
+fastapi==0.168.3
+uvicorn==0.58.0
+boto3==1.45.5
+psycopg2-binary==2.9.13
+SQLAlchemy==2.1.10
+qdrant-client==1.20.1
+openai==3.74.1
+pypdf==7.4.2
+python-dotenv==1.2.4
+pydantic==2.14.4
+pydantic-settings==2.16.4
+tiktoken==0.14.0
+httpx==0.29.0
+requests==2.34.2
+pymupdf==2.3
+jsonschema==4.26.0
+python-dateutil==4.0.0
+python-multipart==0.0.37

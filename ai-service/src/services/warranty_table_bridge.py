@@ -116,6 +116,14 @@ def table_rows_to_coverage_components(
         page = _fw_page(entry.get("code"), _fw_page(entry.get("description")))
 
         period = _build_period(duration, distance)
+        # Keep per-vehicle coverage dates (e.g. VDA tables) so eligibility
+        # questions ("was it covered on 3/29/2019?") can be answered.
+        start = _fw_value(entry.get("start_date"))
+        end = _fw_value(entry.get("end_date"))
+        if start:
+            period["start_date"] = str(start)
+        if end:
+            period["end_date"] = str(end)
         name = _short_name(description, code)
 
         rows.append(

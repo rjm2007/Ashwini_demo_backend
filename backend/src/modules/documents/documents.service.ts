@@ -1,9 +1,9 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from "@nestjs/common";
+import { ConflictException, Injectable, Logger, NotFoundException } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { SendMessageCommand } from "@aws-sdk/client-sqs";
-import { DataSource, ILike, Repository } from "typeorm";
+import { createHash } from "crypto";
+import { DataSource, Repository } from "typeorm";
 import { v4 as uuidv4 } from "uuid";
-import { sqsClient } from "../../config/aws.config";
+import { AI_TIMEOUT, aiFetch, aiServiceUrl } from "../../common/ai/ai-service";
 import { DocumentEntity } from "./entities/document.entity";
 import { DocumentRepository, ProcessingStatus } from "./entities/document-status.enum";
 import { S3Service } from "./s3.service";
@@ -20,23 +20,69 @@ export class DocumentsService {
     private readonly dataSource: DataSource
   ) {}
 
+  /** Records a blocked duplicate for the review analytics. Never throws. */
+  async recordDuplicateEvent(event: {
+    kind: "file_hash" | "vehicle";
+    attemptedFilename?: string | null;
+    existingDocumentId?: string | null;
+    userId?: string | null;
+    documentId?: string | null;
+  }): Promise<void> {
+    try {
+      await this.dataSource.query(
+        // A reviewer retrying the same refused approval must not inflate the
+        // "duplicates blocked" count: one row per (document, existing) pair.
+        `INSERT INTO duplicate_events (kind, attempted_filename, existing_document_id, user_id, document_id)
+         SELECT $1::text, $2::text, $3::uuid, $4::uuid, $5::uuid
+          WHERE $5::uuid IS NULL OR NOT EXISTS (
+            SELECT 1 FROM duplicate_events
+             WHERE document_id = $5::uuid AND existing_document_id IS NOT DISTINCT FROM $3::uuid AND kind = $1::text)`,
+        [
+          event.kind,
+          event.attemptedFilename ?? null,
+          event.existingDocumentId ?? null,
+          event.userId ?? null,
+          event.documentId ?? null
+        ]
+      );
+    } catch (err: any) {
+      this.logger.error(`recordDuplicateEvent failed kind=${event.kind}: ${err?.message ?? err}`);
+    }
+  }
+
   async uploadDocument(file: Express.Multer.File, userId: string, documentType?: string) {
-    const normalizedName = file.originalname.trim();
-    const duplicate = await this.documentsRepository.findOne({
-      where: {
-        originalFilename: ILike(normalizedName)
-      },
-      order: {
-        uploadedAt: "DESC"
-      }
-    });
-    if (duplicate) {
+    // Exact re-upload check by file content. Filenames are NOT compared:
+    // different warranties are often named alike ("warranty.pdf").
+    const fileSha256 = createHash("sha256").update(file.buffer).digest("hex");
+    const existing = await this.documentsRepository
+      .createQueryBuilder("d")
+      .select(["d.id", "d.originalFilename", "d.make", "d.model", "d.year", "d.currentRepository"])
+      .where("d.file_sha256 = :sha", { sha: fileSha256 })
+      .andWhere("d.current_repository <> :rejected", { rejected: DocumentRepository.REJECTED })
+      .orderBy("d.uploaded_at", "DESC")
+      .getOne();
+    if (existing) {
       this.logger.warn(
-        `uploadDocument duplicate blocked filename="${normalizedName}" existingId=${duplicate.id} repository=${duplicate.currentRepository}`
+        `uploadDocument duplicate blocked sha256=${fileSha256} existingId=${existing.id} repository=${existing.currentRepository}`
       );
-      throw new BadRequestException(
-        `A document with filename "${normalizedName}" already exists (id: ${duplicate.id}, repository: ${duplicate.currentRepository}).`
-      );
+      await this.recordDuplicateEvent({
+        kind: "file_hash",
+        attemptedFilename: file.originalname,
+        existingDocumentId: existing.id,
+        userId: userId || null
+      });
+      throw new ConflictException({
+        statusCode: 409,
+        message: "This exact warranty file is already in the system.",
+        duplicateOf: {
+          documentId: existing.id,
+          filename: existing.originalFilename,
+          make: existing.make ?? null,
+          model: existing.model ?? null,
+          year: existing.year ?? null,
+          status: existing.currentRepository
+        }
+      });
     }
 
     const documentId = uuidv4();
@@ -56,52 +102,29 @@ export class DocumentsService {
       currentRepository: DocumentRepository.PENDING_REVIEW,
       processingStatus: ProcessingStatus.UPLOADED,
       uploadedBy: userId,
+      fileSha256
     });
     await this.documentsRepository.save(document);
     this.logger.log(`uploadDocument postgres row created documentId=${documentId}`);
 
-    const aiUrl = process.env.AI_SERVICE_URL;
-    if (aiUrl) {
-      const parseUrl = `${aiUrl.replace(/\/$/, "")}/internal/parse/${documentId}`;
-      this.logger.log(`uploadDocument triggering Act 1 parse -> ${parseUrl}`);
-      fetch(parseUrl, { method: "POST" })
-        .then((res) => {
-          if (!res.ok) {
-            this.logger.warn(`Act 1 trigger returned ${res.status} for ${documentId}`);
-          } else {
-            this.logger.log(`Act 1 trigger accepted for ${documentId}`);
-          }
-        })
-        .catch((err) =>
-          this.logger.error(`Act 1 trigger failed for ${documentId}: ${err?.message ?? err}`)
-        );
-    } else {
-      const queueUrl = process.env.SQS_QUEUE_URL;
-      if (!queueUrl) {
-        this.logger.warn(
-          `AI_SERVICE_URL and SQS_QUEUE_URL not set; processing must be triggered manually for ${documentId}`
-        );
-      } else {
-        try {
-          await sqsClient.send(
-            new SendMessageCommand({
-              QueueUrl: queueUrl,
-              MessageBody: JSON.stringify({
-                documentId,
-                s3Path: s3Key,
-                uploadedBy: userId,
-                stage: "act1"
-              })
-            })
-          );
-          this.logger.log(`uploadDocument sqs enqueued Act 1 documentId=${documentId}`);
-        } catch (err: any) {
-          this.logger.error(
-            `uploadDocument sqs enqueue failed documentId=${documentId} error=${err?.message ?? err}`
-          );
-        }
-      }
+    if (!process.env.AI_SERVICE_URL) {
+      this.logger.error(
+        `AI_SERVICE_URL is not set; using default ${aiServiceUrl()}. Set it so Act 1 parsing reaches the AI service.`
+      );
     }
+    const parsePath = `/internal/parse/${documentId}`;
+    this.logger.log(`uploadDocument triggering Act 1 parse -> ${aiServiceUrl(parsePath)}`);
+    aiFetch(parsePath, { method: "POST" }, AI_TIMEOUT.TRIGGER)
+      .then((res) => {
+        if (!res.ok) {
+          this.logger.warn(`Act 1 trigger returned ${res.status} for ${documentId}`);
+        } else {
+          this.logger.log(`Act 1 trigger accepted for ${documentId}`);
+        }
+      })
+      .catch((err) =>
+        this.logger.error(`Act 1 trigger failed for ${documentId}: ${err?.message ?? err}`)
+      );
 
     this.logger.log(`uploadDocument done documentId=${documentId}`);
     return {

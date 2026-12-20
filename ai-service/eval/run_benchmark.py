@@ -83,7 +83,7 @@ def format_answer(
 
 
 async def run_one(question: str) -> dict:
-    return await answer_question(question, [])
+    return answer_question(question, [])
 
 
 async def main() -> int:

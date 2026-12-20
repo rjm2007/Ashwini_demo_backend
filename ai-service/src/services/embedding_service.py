@@ -2,12 +2,12 @@
 
 import logging
 
-from openai import OpenAI
 
 from ..config import settings
 from .contextual_retrieval import ContextualRetrieval
 from .cost_tracker import record_cost
 from .sparse_encoder import BM25SparseEncoder
+from .openai_client import get_openai_client
 
 logger = logging.getLogger("embedding")
 
@@ -15,7 +15,7 @@ logger = logging.getLogger("embedding")
 def embed_texts(texts: list[str], document_id: str | None = None) -> list[list[float]]:
     if not texts:
         return []
-    client = OpenAI(api_key=settings.openai_api_key)
+    client = get_openai_client()
     response = client.embeddings.create(model="text-embedding-3-small", input=texts)
     usage = getattr(response, "usage", None)
     if usage:

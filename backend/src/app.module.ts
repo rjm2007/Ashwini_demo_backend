@@ -15,6 +15,7 @@ import { DefectsModule } from "./modules/defects/defects.module";
 import { VapiAgentsModule } from "./modules/vapi-agents/vapi-agents.module";
 import { CallsModule } from "./modules/calls/calls.module";
 import { AppSettingsModule } from "./modules/app-settings/app-settings.module";
+import { AnalyticsModule } from "./modules/analytics/analytics.module";
 
 @Module({
   imports: [
@@ -30,7 +31,8 @@ import { AppSettingsModule } from "./modules/app-settings/app-settings.module";
     DefectsModule,
     VapiAgentsModule,
     CallsModule,
-    AppSettingsModule
+    AppSettingsModule,
+    AnalyticsModule
   ],
   providers: [
     // Applied to EVERY route. Routes are authenticated by default and must
