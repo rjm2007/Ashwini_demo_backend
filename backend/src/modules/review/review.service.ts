@@ -364,7 +364,7 @@ export class ReviewService {
     return { documentId, currentRepository: from };
   }
 
-  async getReviewState(documentId: string) {
+  async getReviewState(documentId: string, role?: string) {
     // Returns current workflow state for detail page button visibility.
     const document = await this.documentsService.getDocument(documentId);
     const review = await this.reviewRepository.findOne({ where: { documentId } });
@@ -377,7 +377,9 @@ export class ReviewService {
       processingStatus: document.processingStatus,
       finalStatus,
       canReviewerApprove: isPendingRepository && finalStatus === ReviewFinalStatus.IN_REVIEW,
+      // Certifying is the admin's step; a reviewer's part ends at "Approve as reviewer".
       canAdminApprove:
+        role === UserRole.ADMIN &&
         isPendingRepository &&
         (document.processingStatus === ProcessingStatus.AWAITING_CERTIFICATION ||
           finalStatus === ReviewFinalStatus.REVIEWER_APPROVED),

@@ -24,9 +24,9 @@ export class ReviewController {
 
   @Get(":documentId/state")
   @Roles(UserRole.REVIEWER, UserRole.ADMIN)
-  async state(@Param("documentId", ParseUUIDPipe) documentId: string) {
-    // This function returns the current state for review action controls.
-    return this.reviewService.getReviewState(documentId);
+  async state(@Param("documentId", ParseUUIDPipe) documentId: string, @Req() req: Request & { user?: any }) {
+    // Returns the review state, with action flags for the caller's role only.
+    return this.reviewService.getReviewState(documentId, req.user?.role);
   }
 
   @Patch(":documentId/metadata")
