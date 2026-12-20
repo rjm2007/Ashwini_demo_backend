@@ -27,6 +27,7 @@ from ..services.s3_service import S3Service
 from ..services.strategic_chunker import parse_vin_chassis_from_text
 from ..services.vehicle_fallback_service import run_vehicle_fallback
 from ..services.vehicle_values import clean_vehicle_text, clean_vehicle_year
+from ..services.source_pages import correct_source_pages
 
 logger = logging.getLogger("pipeline")
 logger.setLevel(logging.INFO)
@@ -283,6 +284,7 @@ async def run_act2_process(document_id: str) -> None:
                 full_texts=full_texts,
                 existing_vehicle=existing_vehicle,
                 filename=filename,
+                pages_text=pages_text,
             )
         except Exception as exc:
             schema_err = exc
@@ -334,6 +336,7 @@ async def _run_schema_pipeline(
     full_texts: list[dict] | None = None,
     existing_vehicle: dict | None = None,
     filename: str = "",
+    pages_text: list[dict] | None = None,
 ) -> None:
     from ..services.warranty_schema_extractor import extract_profile, extract_coverage_components
     from ..services.warranty_normalizer import normalize_warranty_schema, compute_completeness, compute_required_fields_missing
@@ -417,6 +420,10 @@ async def _run_schema_pipeline(
     if not ok:
         schema.setdefault("extraction_notes", []).extend(errors)
     finish_step(step, {"valid": ok, "errors": errors[:5]})
+
+    fixed_pages = correct_source_pages(schema.get("coverage_components") or [], pages_text)
+    if fixed_pages:
+        logger.info("[%s] corrected page numbers on %d coverage rows", document_id, fixed_pages)
 
     step = start_step(document_id, 2, "schema", "schema_save", "Saving master schema to database")
     asset = schema.get("asset_context") or {}

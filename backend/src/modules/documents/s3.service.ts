@@ -46,6 +46,13 @@ export class S3Service {
     }
   }
 
+  /** Reads a whole object (warranty PDFs are capped at 50 MB on upload). */
+  async getObjectBuffer(key: string): Promise<Buffer> {
+    const res = await s3Client.send(new GetObjectCommand({ Bucket: this.bucketName, Key: key }));
+    const bytes = await (res.Body as any).transformToByteArray();
+    return Buffer.from(bytes);
+  }
+
   async getSignedUrl(key: string, expiresIn = 300): Promise<string> {
     // This function creates a temporary signed URL for secure PDF viewing.
     return getSignedUrl(

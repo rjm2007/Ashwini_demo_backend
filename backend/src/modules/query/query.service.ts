@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException, UnauthorizedException } from "@nestjs/common";
+import { BadRequestException, Injectable, Logger, NotFoundException, UnauthorizedException } from "@nestjs/common";
 import { AI_TIMEOUT, AI_TIMEOUT_MESSAGE, aiServiceUrl, isTimeoutError } from "../../common/ai/ai-service";
 
 /** How many earlier messages are sent to the AI service as conversation history. */
@@ -74,7 +74,8 @@ export class QueryService {
     userId: string,
     content: string,
     documentId?: string,
-    context?: Record<string, unknown>
+    context?: Record<string, unknown>,
+    role?: string
   ) {
     // This function stores user message, calls AI answer API, and stores assistant response.
     if (!userId) {
@@ -83,6 +84,25 @@ export class QueryService {
     const session = await this.sessionRepository.findOne({ where: { id: sessionId, userId } });
     if (!session) {
       throw new NotFoundException("Session not found");
+    }
+    // Every conversation is about one chosen warranty; there is no open "search everything" chat.
+    if (!documentId) {
+      throw new BadRequestException(
+        "Choose a warranty first: open a document and use its chat, or create a defect for your truck."
+      );
+    }
+    const [doc] = await this.messageRepository.manager.query(
+      `SELECT current_repository, uploaded_by FROM documents WHERE id = $1`, [documentId]
+    );
+    // Drivers may pin chat only to a document they uploaded themselves.
+    if (!doc) {
+      throw new NotFoundException("Document not found");
+    }
+    if (role !== "admin" && role !== "reviewer" && doc.uploaded_by !== userId) {
+      throw new NotFoundException("Document not found");
+    }
+    if (doc.current_repository === "archived") {
+      throw new BadRequestException("This warranty has been removed by the review team, so it can't be searched.");
     }
     const previousUserMessageCount = await this.messageRepository.count({
       where: { sessionId, role: QueryMessageRole.USER }

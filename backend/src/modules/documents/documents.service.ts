@@ -6,6 +6,11 @@ import { v4 as uuidv4 } from "uuid";
 import { AI_TIMEOUT, aiFetch, aiServiceUrl } from "../../common/ai/ai-service";
 import { DocumentEntity } from "./entities/document.entity";
 import { DocumentRepository, ProcessingStatus } from "./entities/document-status.enum";
+import { UserRole } from "../../common/enums/user-role.enum";
+
+/** Who is asking. Drivers (role "user") only ever see documents they uploaded themselves. */
+export type Viewer = { userId?: string; role?: string };
+const isStaff = (v?: Viewer) => v?.role === UserRole.ADMIN || v?.role === UserRole.REVIEWER;
 import { S3Service } from "./s3.service";
 import { ListDocumentsDto } from "./dto/list-documents.dto";
 
@@ -50,15 +55,17 @@ export class DocumentsService {
     }
   }
 
-  async uploadDocument(file: Express.Multer.File, userId: string, documentType?: string) {
+  async uploadDocument(file: Express.Multer.File, userId: string, documentType?: string, role?: string) {
     // Exact re-upload check by file content. Filenames are NOT compared:
     // different warranties are often named alike ("warranty.pdf").
     const fileSha256 = createHash("sha256").update(file.buffer).digest("hex");
     const existing = await this.documentsRepository
       .createQueryBuilder("d")
-      .select(["d.id", "d.originalFilename", "d.make", "d.model", "d.year", "d.currentRepository"])
+      .select(["d.id", "d.originalFilename", "d.make", "d.model", "d.year", "d.currentRepository", "d.uploadedBy"])
       .where("d.file_sha256 = :sha", { sha: fileSha256 })
-      .andWhere("d.current_repository <> :rejected", { rejected: DocumentRepository.REJECTED })
+      .andWhere("d.current_repository NOT IN (:...gone)", {
+        gone: [DocumentRepository.REJECTED, DocumentRepository.ARCHIVED]
+      })
       .orderBy("d.uploaded_at", "DESC")
       .getOne();
     if (existing) {
@@ -74,9 +81,10 @@ export class DocumentsService {
       throw new ConflictException({
         statusCode: 409,
         message: "This exact warranty file is already in the system.",
+        // Drivers never get another user's document id or file name, only the vehicle.
         duplicateOf: {
-          documentId: existing.id,
-          filename: existing.originalFilename,
+          documentId: isStaff({ role }) || existing.uploadedBy === userId ? existing.id : null,
+          filename: isStaff({ role }) || existing.uploadedBy === userId ? existing.originalFilename : null,
           make: existing.make ?? null,
           model: existing.model ?? null,
           year: existing.year ?? null,
@@ -135,13 +143,21 @@ export class DocumentsService {
     };
   }
 
-  async listDocuments(filters: ListDocumentsDto) {
+  async listDocuments(filters: ListDocumentsDto, viewer?: Viewer) {
     // This function lists documents with optional status/repository filters.
     const page = filters.page || 1;
     const limit = filters.limit || 20;
     const query = this.documentsRepository.createQueryBuilder("documents");
+    if (!isStaff(viewer)) {
+      // The shared warranty library powers defect answers, but a driver's Documents
+      // section shows only their own uploads.
+      query.andWhere("documents.uploaded_by = :me", { me: viewer?.userId ?? "" });
+    }
     if (filters.repository) {
       query.andWhere("documents.current_repository = :repo", { repo: filters.repository });
+    } else {
+      // Archived ("deleted") documents only show when asked for explicitly.
+      query.andWhere("documents.current_repository <> :archived", { archived: DocumentRepository.ARCHIVED });
     }
     if (filters.status) {
       query.andWhere("documents.processing_status = :status", { status: filters.status });
@@ -168,9 +184,40 @@ export class DocumentsService {
     return document;
   }
 
-  async getPdfSignedUrl(id: string) {
-    // This function returns a secure temporary URL for document PDF.
+  /** PDF bytes for the in-app viewer (same auth as the API; no bucket CORS needed). */
+  /** 404 (not 403) for a driver asking about someone else's document: do not reveal it exists. */
+  async getDocumentFor(id: string, viewer?: Viewer) {
     const document = await this.getDocument(id);
+    if (!isStaff(viewer) && document.uploadedBy !== viewer?.userId) {
+      throw new NotFoundException("Document not found");
+    }
+    return document;
+  }
+
+  /**
+   * A driver may open a PDF they uploaded, or the warranty cited in one of their own defects
+   * (the "View in PDF" evidence panel). Nothing else.
+   */
+  async assertCanOpenFile(id: string, viewer?: Viewer) {
+    const document = await this.getDocument(id);
+    if (isStaff(viewer) || document.uploadedBy === viewer?.userId) return document;
+    const rows = await this.dataSource.query(
+      `SELECT 1 FROM defects WHERE document_id = $1 AND created_by = $2 LIMIT 1`,
+      [id, viewer?.userId ?? null]
+    );
+    if (!rows.length) throw new NotFoundException("Document not found");
+    return document;
+  }
+
+  async getPdfFile(id: string, viewer?: Viewer): Promise<{ buffer: Buffer; filename: string }> {
+    const document = await this.assertCanOpenFile(id, viewer);
+    const buffer = await this.s3Service.getObjectBuffer(document.s3Path);
+    return { buffer, filename: document.originalFilename || "warranty.pdf" };
+  }
+
+  async getPdfSignedUrl(id: string, viewer?: Viewer) {
+    // This function returns a secure temporary URL for document PDF.
+    const document = await this.assertCanOpenFile(id, viewer);
     const url = await this.s3Service.getSignedUrl(document.s3Path, 300);
     return { url, expiresInSeconds: 300 };
   }

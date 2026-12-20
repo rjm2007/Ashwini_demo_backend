@@ -112,6 +112,9 @@ export class DefectsService {
    * (certified, not yet complete) > pending_review > not_found.
    */
   async checkAvailability(make?: string, model?: string, year?: number, userId?: string) {
+    if (/[\u0000-\u001f\u007f]/.test(`${make ?? ""}${model ?? ""}`)) {
+      throw new BadRequestException("Make and model must be plain text.");
+    }
     const myMake = this.normalizeMakeForGrouping(make);
     const myModel = this.normalizeModelForGrouping(model);
     if (!myMake) {
@@ -346,6 +349,14 @@ export class DefectsService {
     const defect = await this.defectsRepo.findOne({ where: { id: defectId, createdBy: userId } });
     if (!defect) {
       throw new NotFoundException(`Defect with id ${defectId} not found`);
+    }
+    const [doc] = await this.documentsRepo.query(
+      `SELECT current_repository FROM documents WHERE id = $1`, [defect.documentId]
+    );
+    if (doc && doc.current_repository !== DocumentRepository.CERTIFIED) {
+      throw new BadRequestException(
+        "The warranty for this defect has been removed by the review team, so it can't be checked further. Your earlier answers are still shown."
+      );
     }
 
     // History = the latest earlier turns, read BEFORE saving the new message:

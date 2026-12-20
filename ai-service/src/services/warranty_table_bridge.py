@@ -138,6 +138,8 @@ def table_rows_to_coverage_components(
                 "source_reference": {
                     "page": page,
                     "text_reference": description[:500] if description else code,
+                    # Position of the row on the page (Docling, PDF points) for highlighting.
+                    **({"bbox": entry["bbox"]} if entry.get("bbox") else {}),
                 },
                 "confidence_score": 0.95,
             }

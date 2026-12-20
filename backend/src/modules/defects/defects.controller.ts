@@ -4,6 +4,7 @@ import {
   Controller,
   Get,
   Param,
+  ParseUUIDPipe,
   Post,
   Query,
   Req,
@@ -69,7 +70,7 @@ export class DefectsController {
 
   @Get(":id")
   @Roles(UserRole.ADMIN, UserRole.REVIEWER, UserRole.USER)
-  async findOne(@Param("id") id: string, @Req() req: Request & { user?: any }) {
+  async findOne(@Param("id", ParseUUIDPipe) id: string, @Req() req: Request & { user?: any }) {
     return this.defectsService.findOne(id, req.user?.userId);
   }
 
@@ -82,7 +83,7 @@ export class DefectsController {
   @Post(":id/messages")
   @Roles(UserRole.ADMIN, UserRole.REVIEWER, UserRole.USER)
   async addMessage(
-    @Param("id") id: string,
+    @Param("id", ParseUUIDPipe) id: string,
     @Body() messageDto: SendDefectMessageDto,
     @Req() req: Request & { user?: any }
   ) {

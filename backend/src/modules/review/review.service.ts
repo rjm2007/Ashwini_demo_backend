@@ -316,6 +316,54 @@ export class ReviewService {
     return saved;
   }
 
+  /**
+   * Archive = "delete" for admins and reviewers. The document leaves chat search, the
+   * defect panel, the duplicate checks and the default documents list, but its row,
+   * file and drivers' past defects are kept so an admin can restore it.
+   */
+  async archive(documentId: string, userId: string, reason?: string) {
+    const document = await this.loadDocument(documentId);
+    if (document.currentRepository === DocumentRepository.ARCHIVED) {
+      throw new BadRequestException("This document is already archived.");
+    }
+    const meta = (document.metadataJson as Record<string, any>) || {};
+    document.metadataJson = {
+      ...meta,
+      archive: {
+        from: document.currentRepository,
+        by: userId,
+        at: new Date().toISOString(),
+        reason: (reason || "").trim().slice(0, 500) || null
+      }
+    } as any;
+    document.currentRepository = DocumentRepository.ARCHIVED;
+    await this.documentsService.saveDocument(document);
+    await this.setQdrantRepository(documentId, DocumentRepository.ARCHIVED);
+    this.logger.warn(`document archived documentId=${documentId} by=${userId} from=${meta?.archive?.from ?? "?"}`);
+    return { documentId, currentRepository: DocumentRepository.ARCHIVED };
+  }
+
+  /** Admin only: put an archived document back where it was. */
+  async restore(documentId: string, userId: string) {
+    const document = await this.loadDocument(documentId);
+    if (document.currentRepository !== DocumentRepository.ARCHIVED) {
+      throw new BadRequestException("Only archived documents can be restored.");
+    }
+    const meta = (document.metadataJson as Record<string, any>) || {};
+    const from = (meta.archive?.from as DocumentRepository) || DocumentRepository.PENDING_REVIEW;
+    // While it was archived, someone may have certified a warranty for the same truck.
+    if (from === DocumentRepository.CERTIFIED) {
+      await this.assertNotVehicleDuplicate(document, userId);
+    }
+    const { archive, ...rest } = meta;
+    document.metadataJson = { ...rest, lastArchive: { ...archive, restoredBy: userId, restoredAt: new Date().toISOString() } } as any;
+    document.currentRepository = from;
+    await this.documentsService.saveDocument(document);
+    await this.setQdrantRepository(documentId, from);
+    this.logger.log(`document restored documentId=${documentId} by=${userId} to=${from}`);
+    return { documentId, currentRepository: from };
+  }
+
   async getReviewState(documentId: string) {
     // Returns current workflow state for detail page button visibility.
     const document = await this.documentsService.getDocument(documentId);
@@ -453,6 +501,7 @@ export class ReviewService {
         ORDER BY uploaded_at ASC`,
       [doc.id, doc.year ?? null, myMake, "\\ytruck\\y", "\\s+"]
     );
+    const myId = this.extractIdentifier(doc);
     return rows
       .map((r) => ({
         id: r.id as string,
@@ -465,7 +514,10 @@ export class ReviewService {
       }))
       .filter(
         (c) =>
-          this.normalizeMake(c.make) === myMake && this.normalizeModel(c.model) === myModel
+          this.normalizeMake(c.make) === myMake &&
+          // Same model text, or the same VIN/chassis: OCR often writes the model
+          // slightly differently ("VNL64T" vs "VNL64T N") for the very same truck.
+          (this.normalizeModel(c.model) === myModel || (!!myId && this.extractIdentifier(c) === myId))
       );
   }
 

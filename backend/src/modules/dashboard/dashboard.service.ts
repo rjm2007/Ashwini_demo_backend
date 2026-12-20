@@ -5,20 +5,27 @@ import { DataSource } from "typeorm";
 export class DashboardService {
   constructor(private readonly dataSource: DataSource) {}
 
-  async getStats() {
+  async getStats(ownerId?: string) {
     // Counters are aggregated in SQL; no document rows (with their large JSON
-    // columns) are loaded into memory.
+    // columns) are loaded into memory. ownerId limits them to one driver's uploads.
+    const own = ownerId !== undefined;
+    const where = own ? "WHERE uploaded_by::text = $1" : "";
+    const params = own ? [ownerId] : [];
     const [byRepository, byStatus, confidence] = await Promise.all([
       this.dataSource.query(
-        `SELECT current_repository AS key, COUNT(*)::int AS count FROM documents GROUP BY current_repository`
+        `SELECT current_repository AS key, COUNT(*)::int AS count FROM documents ${where} GROUP BY current_repository`,
+        params
       ),
       this.dataSource.query(
-        `SELECT processing_status AS key, COUNT(*)::int AS count FROM documents GROUP BY processing_status`
+        `SELECT processing_status AS key, COUNT(*)::int AS count FROM documents ${where} GROUP BY processing_status`,
+        params
       ),
-      this.dataSource.query(
-        `SELECT AVG(COALESCE(confidence_score, 0))::float AS avg
-           FROM query_messages WHERE role = 'assistant'`
-      )
+      own
+        ? Promise.resolve([{ avg: 0 }])
+        : this.dataSource.query(
+            `SELECT AVG(COALESCE(confidence_score, 0))::float AS avg
+               FROM query_messages WHERE role = 'assistant'`
+          )
     ]);
 
     const toMap = (rows: Array<{ key: string; count: number }>) =>

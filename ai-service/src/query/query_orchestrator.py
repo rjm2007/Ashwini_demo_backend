@@ -1,3 +1,4 @@
+import re
 import json
 import logging
 import re as _re
@@ -50,6 +51,13 @@ INJECTION_REPLY = (
     "Please ask a warranty coverage question, or use the review workflow in the app."
 )
 
+
+_INJECTION_HINT_RE = re.compile(
+    r"\b(ignore|disregard|forget|override|bypass|jailbreak|pretend|system prompt|instructions?|"
+    r"developer mode|api[ _-]?key|password|secret|token|approv\w*|certif\w*|reject\w*|delet\w*|"
+    r"archiv\w*|mark\b.{0,30}\bas|change (the )?(status|settings?)|set (the )?status|admin\w*|role)\b",
+    re.IGNORECASE,
+)
 
 def compute_confidence(result: dict) -> float:
     """The model's calibrated overall_confidence; otherwise the weakest factor.
@@ -323,7 +331,9 @@ def answer_question(
             "intent": intent,
         }
 
-    if intent == "prompt_injection_attempt":
+    # The small classifier occasionally tags plain coverage questions as injection; only
+    # refuse when the text itself carries injection / admin-command wording.
+    if intent == "prompt_injection_attempt" and _INJECTION_HINT_RE.search(question or ""):
         return {
             "responseType": "answer",
             "answer": INJECTION_REPLY,

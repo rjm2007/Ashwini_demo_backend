@@ -124,17 +124,19 @@ def decide_one_clause(elig, context_confidence, strong_exclusion):
     """
     if strong_exclusion:
         return "NOT_COVERED"
-    if context_confidence < 0.5:
-        return "NOT_COVERED"
 
     mileage_state = _mileage_overage_state(elig)
     time_state = _time_overage_state(elig)
     states = [s for s in (mileage_state, time_state) if s is not None]
 
+    if "far" in states:
+        return "NOT_COVERED"           # well outside a hard limit, whatever the match strength
+    # A weak match is not evidence of "not covered": a wrong "not covered" can make a driver
+    # drop a valid claim, so an uncertain match goes to a human instead.
+    if context_confidence is not None and context_confidence < 0.5:
+        return "POSSIBLY_COVERED"
     if not states:
         return "POSSIBLY_COVERED"      # matched but no date/mileage to confirm at all
-    if "far" in states:
-        return "NOT_COVERED"           # clearly, unambiguously outside a hard limit
     if all(s == "ok" for s in states):
         return "COVERED"               # within every limit we could check
     return "POSSIBLY_COVERED"          # borderline on at least one factor — let a human confirm

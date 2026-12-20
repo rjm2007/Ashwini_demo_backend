@@ -1,4 +1,4 @@
-import { IsDateString, IsInt, IsOptional, IsString, IsUUID, Min, MinLength } from "class-validator";
+import { IsDateString, IsInt, IsOptional, IsString, IsUUID, Min, MinLength, Max } from "class-validator";
 
 export class CreateDefectDto {
   @IsUUID()
@@ -15,5 +15,6 @@ export class CreateDefectDto {
   @IsOptional()
   @IsInt()
   @Min(0)
+  @Max(5_000_000)
   currentMileage?: number;
 }

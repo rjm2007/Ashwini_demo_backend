@@ -167,3 +167,22 @@ def test_clean_vda_rows_unchanged():
     got = {e["code"]["value"]: e["description"]["value"] for e in parse_coverage_codes_from_tables(_cells(rows))}
     assert got["U030"].startswith("Frame & Crossmembers")
     assert got["U065"].endswith("continued text")
+
+
+def test_rows_carry_page_boxes_for_highlighting():
+    from src.services.coverage_table_parser import parse_coverage_codes_from_tables
+
+    def c(text, col, top):
+        return {"text": text, "start_col_offset_idx": col,
+                "bbox": {"l": 70 + col * 100, "t": top, "r": 160 + col * 100, "b": top + 12, "coord_origin": "TOPLEFT"}}
+
+    cells = [
+        c("Coverage", 0, 100), c("Description", 1, 100),
+        c("TOW4", 0, 130), c("BREAKDOWN CLAIM JOB (DC10) Frame & Crossmembers, 72 Months/750,000 Miles", 1, 130),
+        c("U030", 0, 150),
+    ]
+    # make TOW4 a drifted row by giving it a code-less predecessor
+    cells[2:2] = [c("TOW2", 0, 115), c("CLAIM JOB (DC10) TOWING on engine failures 24 months/250,000 miles", 1, 115)]
+    rows = {e["code"]["value"]: e for e in parse_coverage_codes_from_tables([{"data": {"table_cells": cells}, "prov": [{"page_no": 1}]}])}
+    assert rows["TOW2"]["bbox"]["t"] == 115
+    assert all("bbox" in r for r in rows.values())

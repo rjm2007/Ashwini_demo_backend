@@ -442,8 +442,11 @@ def _fmt_date(s):
     except Exception:
         return s
 
-def _clause_explanation(decision, row, elig, interp_public):
+def _clause_explanation(decision, row, elig, interp_public, confidence=None):
     name = row.get("coverage_name")
+    if decision == "POSSIBLY_COVERED" and confidence is not None and confidence < 0.5:
+        return (f"This might fall under your {name} coverage, but the warranty wording is not a clear "
+                "match for your problem, so a reviewer should confirm it.")
     if decision == "INFORMATION_ONLY":
         return f"Relates to your {name} coverage. Add the truck's purchase date and current mileage in the fields above the chat box, then ask again to check it."
     if decision == "COVERED":
@@ -593,7 +596,7 @@ def _clause_context(reported_defect, row, document_id, llm):
         __import__("json").dumps({
             "reported_defect": reported_defect,
             "warranty_heading": row.get("coverage_name"),
-            "chunk_text": top.get("text") or (row.get("source_reference") or {}).get("text_reference", ""),
+            "chunk_text": top.get("chunkText") or top.get("text") or (row.get("source_reference") or {}).get("text_reference", ""),
         }),
         _load_prompt("context_why_matched.txt"),
         stage="why_matched",
@@ -610,6 +613,14 @@ def _clause_context(reported_defect, row, document_id, llm):
         "why_matched": j.get("why_matched", ""),
         "context_confidence_score": round(float(conf), 2),
     }
+
+def _clause_quote(row: dict) -> str:
+    """The clause's own words from the PDF (not the AI's summary), trimmed for display."""
+    ref = row.get("source_reference") or {}
+    text = ref.get("text_reference") or row.get("coverage_name_raw") or row.get("coverage_name") or ""
+    text = " ".join(str(text).split())
+    return text[:400]
+
 
 def handle_defect_workflow(question, context, document_id, conversation_history):
     import json as _json
@@ -710,7 +721,13 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
             "chunk_id": cx["chunk_id"],
             "decision": decision,
             "asset_eligibility": elig,
-            "explanation": _clause_explanation(decision, row, elig, interp_public),
+            "explanation": _clause_explanation(decision, row, elig, interp_public,
+                                               cx["context_confidence_score"]),
+            # Evidence for the "view in PDF" panel: the exact source text and, for
+            # parsed tables, where it sits on the page (PDF points, Docling bbox).
+            "document_id": document_id,
+            "quote": _clause_quote(row),
+            "bbox": (row.get("source_reference") or {}).get("bbox"),
         })
 
     # sort by confidence, re-rank

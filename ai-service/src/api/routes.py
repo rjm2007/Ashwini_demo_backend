@@ -38,7 +38,7 @@ class SetRepositoryRequest(BaseModel):
     repository: str
 
 
-ALLOWED_REPOSITORIES = {"pending_review", "reviewer_approved", "certified", "rejected"}
+ALLOWED_REPOSITORIES = {"pending_review", "reviewer_approved", "certified", "rejected", "archived"}
 
 
 @router.get("/health")

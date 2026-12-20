@@ -220,7 +220,9 @@ def _cell_y_center(cell: dict) -> float | None:
     return None
 
 
-def _grid_from_cells_geometric(cells: list[dict], y_tol: float = 8.0) -> dict[int, dict[int, str]]:
+def _grid_from_cells_geometric(
+    cells: list[dict], y_tol: float = 8.0, boxes_out: dict[int, dict] | None = None
+) -> dict[int, dict[int, str]]:
     """Cluster cells into logical rows by bbox y-center (robust to offset drift).
 
     Falls back to offset-index grid when no bbox data is present (safe default)."""
@@ -251,6 +253,10 @@ def _grid_from_cells_geometric(cells: list[dict], y_tol: float = 8.0) -> dict[in
 
     grid: dict[int, dict[int, str]] = {}
     for r_idx, (_, members) in enumerate(rows):
+        if boxes_out is not None:
+            box = _union_bbox(members)
+            if box:
+                boxes_out[r_idx] = box
         for cell in members:
             text = (cell.get("text") or "").strip()
             if not text:
@@ -261,6 +267,47 @@ def _grid_from_cells_geometric(cells: list[dict], y_tol: float = 8.0) -> dict[in
             grid.setdefault(r_idx, {})[col] = text
     return grid
 
+
+def _cell_bbox(cell: dict) -> dict | None:
+    bbox = cell.get("bbox")
+    if isinstance(bbox, dict) and all(k in bbox for k in ("l", "t", "r", "b")):
+        return bbox
+    return None
+
+
+def _union_bbox(cells: list[dict]) -> dict | None:
+    """Smallest box around the cells, in Docling page coordinates (PDF points)."""
+    boxes = [b for b in (_cell_bbox(c) for c in cells) if b]
+    if not boxes:
+        return None
+    origin = boxes[0].get("coord_origin", "TOPLEFT")
+    top_left = str(origin).upper() == "TOPLEFT"
+    return {
+        "l": round(min(b["l"] for b in boxes), 1),
+        "r": round(max(b["r"] for b in boxes), 1),
+        # TOPLEFT: t < b. BOTTOMLEFT: t > b.
+        "t": round((min if top_left else max)(b["t"] for b in boxes), 1),
+        "b": round((max if top_left else min)(b["b"] for b in boxes), 1),
+        "coord_origin": origin,
+    }
+
+
+def _merge_boxes(*boxes: dict | None) -> dict | None:
+    present = [b for b in boxes if b]
+    if not present:
+        return None
+    return _union_bbox([{"bbox": b} for b in present])
+
+
+
+def _row_band(row_box: dict | None, text_box: dict | None) -> dict | None:
+    """Vertical extent of row_box, horizontal extent of both boxes."""
+    if not row_box:
+        return text_box
+    if not text_box:
+        return row_box
+    merged = _merge_boxes(row_box, text_box) or row_box
+    return {**merged, "t": row_box["t"], "b": row_box["b"]}
 
 def _grid_from_cells(cells: list[dict]) -> dict[int, dict[int, str]]:
     grid: dict[int, dict[int, str]] = {}
@@ -342,7 +389,8 @@ def parse_coverage_codes_from_tables(tables: list[dict]) -> list[dict]:
         cells = (data.get("table_cells") or []) if isinstance(data, dict) else []
         if not cells:
             continue
-        grid = _grid_from_cells_geometric(cells)
+        row_boxes: dict[int, dict] = {}
+        grid = _grid_from_cells_geometric(cells, boxes_out=row_boxes)
         if not grid:
             continue
         cols = _identify_columns(grid)
@@ -353,6 +401,7 @@ def parse_coverage_codes_from_tables(tables: list[dict]) -> list[dict]:
 
         last_entry: dict | None = None
         pending: str | None = None   # description that belongs to the next code row (drift)
+        pending_box: dict | None = None
         for row_idx in sorted(grid):
             row = grid[row_idx]
             code_raw = (row.get(code_col) or "").strip()
@@ -363,21 +412,29 @@ def parse_coverage_codes_from_tables(tables: list[dict]) -> list[dict]:
                 start_raw = (row.get(start_col) or "").strip() if start_col is not None else ""
                 end_raw = (row.get(end_col) or "").strip() if end_col is not None else ""
                 rest, stripped = _strip_tail_prefix(desc_raw)
+                box = row_boxes.get(row_idx)
                 if pending is not None:
+                    # On the page itself the code row is the right row (only the OCR text
+                    # grouping drifted), so outline the code row, widened to the text column.
+                    own_box = _row_band(box, pending_box)
                     if not rest:
-                        own, pending = pending, None
+                        own, pending, pending_box = pending, None, None
                     elif not _starts_new_description(rest):
-                        own, pending = f"{pending} {rest}".strip(), None
+                        own, pending, pending_box = f"{pending} {rest}".strip(), None, None
                     else:
-                        own, pending = pending, rest
+                        own, pending, pending_box = pending, rest, box
                 else:
                     own = rest if stripped else desc_raw
+                    own_box = box
                 for code in codes:
                     entry = _make_entry(code, own, start_raw, end_raw, page=page)
+                    if own_box:
+                        entry["bbox"] = own_box
                     out.append(entry)
                     last_entry = entry
             elif not code_raw and desc_raw and pending is not None:
                 pending = f"{pending} {desc_raw}".strip()
+                pending_box = _merge_boxes(pending_box, row_boxes.get(row_idx))
             elif not code_raw and desc_raw and last_entry is not None and (
                 (lambda r: r[1] and _starts_new_description(r[0])
                  and bool((last_entry.get("duration") or {}).get("value")))(_strip_tail_prefix(desc_raw))
@@ -385,11 +442,14 @@ def parse_coverage_codes_from_tables(tables: list[dict]) -> list[dict]:
                 # Code-less row that starts a new coverage after a wrapped tail:
                 # the codes below are shifted down by one row from here on.
                 pending = _strip_tail_prefix(desc_raw)[0]
+                pending_box = row_boxes.get(row_idx)
             elif not code_raw and desc_raw and last_entry is not None:
                 prev = last_entry["description"]
                 prev_val = (prev.get("value") or "") if isinstance(prev, dict) else ""
                 merged = f"{prev_val} {desc_raw}".strip()
                 last_entry["description"] = _fw(merged, page=page)
+                if last_entry.get("bbox"):
+                    last_entry["bbox"] = _merge_boxes(last_entry["bbox"], row_boxes.get(row_idx))
                 duration, distance = _parse_duration_distance(merged)
                 if duration:
                     last_entry["duration"] = _fw(duration, page=page)

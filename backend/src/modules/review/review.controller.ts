@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Req, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Req, UseGuards } from "@nestjs/common";
 import { Request } from "express";
 import { Roles } from "../../common/decorators/roles.decorator";
 import { RolesGuard } from "../../common/guards/roles.guard";
@@ -8,6 +8,7 @@ import { UpdateMetadataDto } from "./dto/update-metadata.dto";
 import { ReviewerApproveDto } from "./dto/reviewer-approve.dto";
 import { AdminApproveDto } from "./dto/admin-approve.dto";
 import { RejectDto } from "./dto/reject.dto";
+import { ArchiveDto } from "./dto/archive.dto";
 
 @Controller("review")
 @UseGuards(RolesGuard)
@@ -23,14 +24,14 @@ export class ReviewController {
 
   @Get(":documentId/state")
   @Roles(UserRole.REVIEWER, UserRole.ADMIN)
-  async state(@Param("documentId") documentId: string) {
+  async state(@Param("documentId", ParseUUIDPipe) documentId: string) {
     // This function returns the current state for review action controls.
     return this.reviewService.getReviewState(documentId);
   }
 
   @Patch(":documentId/metadata")
   @Roles(UserRole.REVIEWER, UserRole.ADMIN)
-  async updateMetadata(@Param("documentId") documentId: string, @Body() dto: UpdateMetadataDto) {
+  async updateMetadata(@Param("documentId", ParseUUIDPipe) documentId: string, @Body() dto: UpdateMetadataDto) {
     // This function updates extracted metadata before approval.
     return this.reviewService.updateMetadata(documentId, dto);
   }
@@ -38,7 +39,7 @@ export class ReviewController {
   @Post(":documentId/reviewer-approve")
   @Roles(UserRole.REVIEWER, UserRole.ADMIN)
   async reviewerApprove(
-    @Param("documentId") documentId: string,
+    @Param("documentId", ParseUUIDPipe) documentId: string,
     @Body() dto: ReviewerApproveDto,
     @Req() req: Request & { user?: any }
   ) {
@@ -49,7 +50,7 @@ export class ReviewController {
   @Post(":documentId/admin-approve")
   @Roles(UserRole.ADMIN)
   async adminApprove(
-    @Param("documentId") documentId: string,
+    @Param("documentId", ParseUUIDPipe) documentId: string,
     @Body() dto: AdminApproveDto,
     @Req() req: Request & { user?: any }
   ) {
@@ -60,11 +61,28 @@ export class ReviewController {
   @Post(":documentId/reject")
   @Roles(UserRole.REVIEWER, UserRole.ADMIN)
   async reject(
-    @Param("documentId") documentId: string,
+    @Param("documentId", ParseUUIDPipe) documentId: string,
     @Body() dto: RejectDto,
     @Req() req: Request & { user?: any }
   ) {
     // This function rejects the document and archives it.
     return this.reviewService.reject(documentId, req.user?.userId, dto.reason);
+  }
+
+  @Post(":documentId/archive")
+  @Roles(UserRole.REVIEWER, UserRole.ADMIN)
+  async archive(
+    @Param("documentId", ParseUUIDPipe) documentId: string,
+    @Body() dto: ArchiveDto,
+    @Req() req: Request & { user?: any }
+  ) {
+    // "Delete" in the UI: hides the document everywhere but keeps history. Admin can restore.
+    return this.reviewService.archive(documentId, req.user?.userId, dto?.reason);
+  }
+
+  @Post(":documentId/restore")
+  @Roles(UserRole.ADMIN)
+  async restore(@Param("documentId", ParseUUIDPipe) documentId: string, @Req() req: Request & { user?: any }) {
+    return this.reviewService.restore(documentId, req.user?.userId);
   }
 }

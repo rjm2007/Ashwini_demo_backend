@@ -1,12 +1,14 @@
-import { IsObject, IsOptional, IsString, MinLength } from "class-validator";
+import { IsObject, IsOptional, IsString, IsUUID, MinLength } from "class-validator";
 
 export class SendMessageDto {
   @IsString()
   @MinLength(2)
   content!: string;
 
+  // Required in practice (the service refuses a message without it, with a friendly
+  // message); optional here only so that refusal can explain what to do.
   @IsOptional()
-  @IsString()
+  @IsUUID()
   documentId?: string;
 
   @IsOptional()
