@@ -162,13 +162,26 @@ export class DocumentsService {
     if (filters.status) {
       query.andWhere("documents.processing_status = :status", { status: filters.status });
     }
+    // Lists never send the large extracted JSON (schema, document tree): that was
+    // ~20 KB per row. The coverage count the list shows is computed in SQL instead.
+    const heavy = new Set(["masterSchemaJson", "documentTreeJson", "documentSectionsJson", "sectionExtractsJson", "aiSummaryText"]);
+    const light = this.documentsRepository.metadata.columns
+      .map((c) => c.propertyName)
+      .filter((name) => !heavy.has(name))
+      .map((name) => `documents.${name}`);
+    query.select(light);
     query.orderBy("documents.uploaded_at", "DESC").skip((page - 1) * limit).take(limit);
     const [data, total] = await query.getManyAndCount();
-    const enriched = data.map((doc) => {
-      const schema = (doc.masterSchemaJson || {}) as Record<string, unknown>;
-      const rows = Array.isArray(schema.coverage_components) ? schema.coverage_components : [];
-      return { ...doc, coverageCount: rows.length };
-    });
+    const counts: Array<{ id: string; n: number }> = data.length
+      ? await this.dataSource.query(
+          `SELECT id, CASE WHEN jsonb_typeof(master_schema_json->'coverage_components') = 'array'
+                     THEN jsonb_array_length(master_schema_json->'coverage_components') ELSE 0 END AS n
+             FROM documents WHERE id = ANY($1::uuid[])`,
+          [data.map((d) => d.id)]
+        )
+      : [];
+    const countById = new Map(counts.map((c) => [c.id, Number(c.n)]));
+    const enriched = data.map((doc) => ({ ...doc, coverageCount: countById.get(doc.id) ?? 0 }));
     return { data: enriched, total, page, limit };
   }
 
