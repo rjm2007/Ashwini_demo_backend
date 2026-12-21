@@ -10,8 +10,12 @@ Return this exact shape:
   "is_accident_or_misuse": <true or false>,
   "candidate_targets": [
     {"system":"<see SYSTEM list>","subsystem":"<see SUBSYSTEM list>","component_group":"<short>","confidence":<0.0-1.0>}
-  ]
+  ],
+  "mentioned_vehicle": {"make": "<truck make the DRIVER's text names, else null>", "model": "<model named, else null>", "engine": "<engine named, e.g. Detroit DD15, else null>"}
 }
+
+mentioned_vehicle: copy ONLY what the driver's own words say. Never fill it from the "asset" input.
+Use null for anything not named.
 
 SYSTEM must be one of EXACTLY these words:
 Powertrain, HVAC, Chassis, Cab, Emission, Electrical, Basic

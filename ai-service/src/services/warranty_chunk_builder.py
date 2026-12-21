@@ -80,6 +80,9 @@ def build_warranty_chunks(master: dict, metadata: dict, document_id: str) -> lis
         ref = _clean(src.get("text_reference"))
         if ref:
             text_parts.append(ref)
+        excl = [str(x) for x in (row.get("exclusions") or []) if x]
+        if excl:
+            text_parts.append("Excludes: " + "; ".join(excl) + ".")
 
         payload_meta = {
             "coverage_id": cid,
@@ -115,6 +118,9 @@ def build_warranty_chunks(master: dict, metadata: dict, document_id: str) -> lis
                 continue
             title = _clean(item.get("title")) or section_type.replace("_", " ").title()
             body = _clean(item.get("text"))
+            items = [str(x) for x in (item.get("items") or []) if x]
+            if items:
+                body = f"{body} Items: {'; '.join(items)}." if body else "; ".join(items)
             if not body:
                 continue
             chunks.append(

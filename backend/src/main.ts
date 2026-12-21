@@ -2,6 +2,8 @@ import { ValidationPipe } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import { AppModule } from "./app.module";
 import { json } from "express";
+import helmet from "helmet";
+import { NestExpressApplication } from "@nestjs/platform-express";
 import { requireJwtSecret } from "./modules/auth/jwt-secret";
 
 /**
@@ -36,9 +38,20 @@ async function bootstrap() {
   // Refuse to start without a strong JWT secret: an empty or short secret
   // lets anyone forge a token for any role.
   requireJwtSecret();
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  app.disable("x-powered-by");
+  // Security headers. This is a JSON/PDF API used cross-origin by the frontend,
+  // so resources may be read cross-origin (CORS still decides who may call).
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: "cross-origin" },
+      contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } }
+    })
+  );
   app.enableCors({ origin: resolveCorsOrigins(), credentials: true });
-  app.use(json({ limit: "20mb" }));
+  // Largest legitimate JSON body is a chat message with its context (< 100 KB).
+  // Files go through multipart with their own limits.
+  app.use(json({ limit: "1mb" }));
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,

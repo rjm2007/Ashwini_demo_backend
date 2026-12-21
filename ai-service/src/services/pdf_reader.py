@@ -22,8 +22,6 @@ import logging
 import time
 from pathlib import Path
 
-import httpx
-
 from .ocr_config import OcrConfig
 from .openai_compat import chat_create_kwargs
 
@@ -41,7 +39,7 @@ class PDFReader:
     def __init__(self, cfg: OcrConfig):
         self.cfg = cfg
 
-    def extract(self, pdf_path: str, method: str = "auto") -> list[dict]:
+    def extract(self, pdf_path: str, method: str = "auto", document_id: str | None = None) -> list[dict]:
         """
         Extract per-page text from a PDF.
 
@@ -54,13 +52,15 @@ class PDFReader:
         """
         pdf_path = str(Path(pdf_path).resolve())
         logger.info("PDFReader.extract(%s, method=%s)", Path(pdf_path).name, method)
+        # Which tier produced the pages (cost attribution in the pipeline).
+        self.last_tier = method if method != "auto" else None
 
         if method == "textract":
             return self._try_textract(pdf_path)
         elif method == "docling":
             return self._try_docling(pdf_path)
         elif method == "openai_vision":
-            return self._try_openai_vision(pdf_path)
+            return self._try_openai_vision(pdf_path, document_id=document_id)
 
         # Auto: try each tier in order
         # ── Tier 1: AWS Textract ────────────────────────────────
@@ -69,6 +69,7 @@ class PDFReader:
                 pages = self._try_textract(pdf_path)
                 if self._has_useful_text(pages):
                     logger.info("Tier 1 (Textract) succeeded: %d pages", len(pages))
+                    self.last_tier = "textract"
                     return pages
                 logger.warning("Tier 1 (Textract) returned no useful text, trying Tier 2")
             except Exception as e:
@@ -81,6 +82,7 @@ class PDFReader:
             pages = self._try_docling(pdf_path)
             if self._has_useful_text(pages):
                 logger.info("Tier 2 (Docling Docker) succeeded: %d pages", len(pages))
+                self.last_tier = "docling"
                 return pages
             logger.warning("Tier 2 (Docling Docker) returned no useful text, trying Tier 3")
         except Exception as e:
@@ -89,9 +91,10 @@ class PDFReader:
         # ── Tier 3: OpenAI Vision ───────────────────────────────
         if self.cfg.openai_api_key:
             try:
-                pages = self._try_openai_vision(pdf_path)
+                pages = self._try_openai_vision(pdf_path, document_id=document_id)
                 if self._has_useful_text(pages):
                     logger.info("Tier 3 (OpenAI Vision) succeeded: %d pages", len(pages))
+                    self.last_tier = "openai_vision"
                     return pages
             except Exception as e:
                 logger.error("Tier 3 (OpenAI Vision) failed: %s", e)
@@ -187,97 +190,71 @@ class PDFReader:
     # ════════════════════════════════════════════════════════════
 
     def _try_docling(self, pdf_path: str) -> list[dict]:
+        """OCR through the self-hosted docling-serve container.
+
+        docling-serve exposes POST /v1/convert/file (multipart "files"); the old
+        POST /convert path does not exist and always returned 404. This reuses the
+        same request and response handling as the main Act 1 parse, including the
+        one-conversion-at-a-time lock.
         """
-        Call the self-hosted Docling Docker service via REST API.
+        from .docling_structure_service import convert_pages_text
 
-        The docling-service container exposes:
-          POST /convert  — accepts multipart PDF upload, returns per-page text JSON
-
-        Start it with:
-          docker compose up docling  (if added to main docker-compose.yml)
-          OR
-          cd docling-service && docker build -t docling-api . && docker run -p 5001:5001 docling-api
-        """
-        docling_url = self.cfg.docling_url.rstrip("/")
-        convert_url = f"{docling_url}/convert"
-
-        logger.info("  [Docling Docker] Calling %s for %s", convert_url, Path(pdf_path).name)
-
-        # First check if the service is reachable
-        try:
-            health_resp = httpx.get(f"{docling_url}/health", timeout=5.0)
-            if health_resp.status_code != 200:
-                raise RuntimeError(f"Docling service unhealthy: status {health_resp.status_code}")
-            logger.info("  [Docling Docker] Service is healthy")
-        except httpx.ConnectError:
-            raise RuntimeError(
-                f"Docling service not reachable at {docling_url}. "
-                "Start it with: docker compose up docling"
-            )
-        except httpx.TimeoutException:
-            raise RuntimeError(f"Docling service timed out at {docling_url}")
-
-        # Send the PDF file for conversion
-        # Timeout is generous because large PDFs can take 30-60s
-        with open(pdf_path, "rb") as f:
-            files = {"file": (Path(pdf_path).name, f, "application/pdf")}
-            resp = httpx.post(convert_url, files=files, timeout=300.0)
-
-        if resp.status_code != 200:
-            error_detail = resp.text[:500]
-            raise RuntimeError(
-                f"Docling conversion failed (HTTP {resp.status_code}): {error_detail}"
-            )
-
-        data = resp.json()
-        pages = data.get("pages", [])
-        total_chars = data.get("total_chars", sum(len(p.get("text", "")) for p in pages))
-
+        t0 = time.time()
+        logger.info("  [Docling Docker] /v1/convert/file for %s", Path(pdf_path).name)
+        pages = convert_pages_text(Path(pdf_path))
         logger.info(
             "  [Docling Docker] Extracted %d pages, %d chars in %.1fs",
-            len(pages), total_chars, data.get("elapsed_seconds", 0),
+            len(pages), sum(len(p.get("text", "")) for p in pages), time.time() - t0,
         )
-
         return pages
 
     # ════════════════════════════════════════════════════════════
     # Tier 3: OpenAI Vision (render pages → GPT-4o-mini vision)
     # ════════════════════════════════════════════════════════════
 
-    def _try_openai_vision(self, pdf_path: str) -> list[dict]:
+    def _try_openai_vision(self, pdf_path: str, document_id: str | None = None) -> list[dict]:
         """
-        Render each PDF page to an image, send to OpenAI Vision API.
-        Uses pymupdf (fitz) for rendering and GPT-4o-mini for OCR.
+        Render PDF pages to images and OCR them with the small OpenAI model.
 
-        This is the most expensive tier but works on any PDF.
+        The most expensive tier: capped at OCR_VISION_MAX_PAGES pages (default 15),
+        a few pages in parallel, and every call is recorded in cost_events
+        (stage "ocr_vision") against the document.
         """
         try:
             import fitz  # pymupdf
         except ImportError:
             raise RuntimeError("pymupdf not installed. Run: pip install pymupdf")
 
-        from openai import OpenAI
+        import contextvars
+        from concurrent.futures import ThreadPoolExecutor
 
-        client = OpenAI(api_key=self.cfg.openai_api_key)
+        from ..config import settings
+        from .cost_tracker import record_cost
+        from .openai_client import get_openai_client
+
+        client = get_openai_client()
+        model = self.cfg.small_model
         doc = fitz.open(pdf_path)
-        pages: list[dict] = []
+        total_pages = len(doc)
+        limit = max(0, int(settings.ocr_vision_max_pages))
+        n_pages = min(total_pages, limit)
+        if n_pages < total_pages:
+            logger.warning(
+                "  [OpenAI Vision] %d pages; OCR capped at the first %d (OCR_VISION_MAX_PAGES)",
+                total_pages, n_pages,
+            )
+        logger.info("  [OpenAI Vision] Processing %d pages from %s", n_pages, Path(pdf_path).name)
 
-        logger.info("  [OpenAI Vision] Processing %d pages from %s",
-                     len(doc), Path(pdf_path).name)
+        images: list[str] = []
+        for page_idx in range(n_pages):
+            pix = doc[page_idx].get_pixmap(dpi=200)
+            images.append(base64.b64encode(pix.tobytes("png")).decode("utf-8"))
+        doc.close()
 
-        for page_idx in range(len(doc)):
-            page = doc[page_idx]
-            # Render page to PNG at 200 DPI (good balance of quality vs size)
-            pix = page.get_pixmap(dpi=200)
-            img_bytes = pix.tobytes("png")
-            b64_image = base64.b64encode(img_bytes).decode("utf-8")
-
-            logger.info("  [OpenAI Vision] Page %d/%d (%.1f KB image)",
-                         page_idx + 1, len(doc), len(img_bytes) / 1024)
-
+        def ocr_page(page_idx: int) -> dict:
             try:
                 resp = client.chat.completions.create(
-                    model=self.cfg.small_model,
+                    model=model,
                     messages=[
                         {
                             "role": "system",
@@ -294,7 +271,7 @@ class PDFReader:
                                 {
                                     "type": "image_url",
                                     "image_url": {
-                                        "url": f"data:image/png;base64,{b64_image}",
+                                        "url": f"data:image/png;base64,{images[page_idx]}",
                                         "detail": "high",
                                     },
                                 },
@@ -305,16 +282,31 @@ class PDFReader:
                             ],
                         },
                     ],
-                    **chat_create_kwargs(self.cfg.small_model, 4000),
+                    **chat_create_kwargs(model, 4000),
                 )
+                usage = getattr(resp, "usage", None)
+                if usage:
+                    record_cost(
+                        stage="ocr_vision",
+                        provider="openai",
+                        model=model,
+                        document_id=document_id,
+                        input_tokens=getattr(usage, "prompt_tokens", None),
+                        output_tokens=getattr(usage, "completion_tokens", None),
+                    )
                 text = resp.choices[0].message.content or ""
-                pages.append({"page": page_idx + 1, "text": text.strip()})
-
+                logger.info("  [OpenAI Vision] Page %d/%d done", page_idx + 1, n_pages)
+                return {"page": page_idx + 1, "text": text.strip()}
             except Exception as e:
                 logger.warning("  [OpenAI Vision] Page %d failed: %s", page_idx + 1, e)
-                pages.append({"page": page_idx + 1, "text": ""})
+                return {"page": page_idx + 1, "text": ""}
 
-        doc.close()
+        workers = max(1, min(int(settings.ocr_vision_workers), n_pages or 1))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vision") as pool:
+            # copy_context keeps the per-request cost total working inside the threads
+            futures = [pool.submit(contextvars.copy_context().run, ocr_page, i) for i in range(n_pages)]
+            pages = [f.result() for f in futures]
+
         total = sum(len(p["text"]) for p in pages)
         logger.info("  [OpenAI Vision] Done: %d pages, %d chars", len(pages), total)
         return pages

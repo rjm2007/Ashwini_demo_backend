@@ -32,7 +32,10 @@ def model_rates(model: str) -> dict[str, float]:
     return _MODEL_RATES[max(prefixes, key=len)] if prefixes else _UNKNOWN_RATES
 
 
+# AWS Textract DetectDocumentText: $1.50 per 1,000 pages.
 _OCR_PAGE_RATE = 0.0015
+# Self-hosted providers have no per-page bill (the server cost is infrastructure).
+_FREE_PROVIDERS = {"docling"}
 
 
 def estimate_cost_usd(
@@ -44,6 +47,8 @@ def estimate_cost_usd(
     units: float | None = None,
     unit_kind: str | None = None,
 ) -> float:
+    if (provider or "").lower() in _FREE_PROVIDERS:
+        return 0.0
     if unit_kind == "page" and units:
         return round(float(units) * _OCR_PAGE_RATE, 6)
     rates = model_rates(model)

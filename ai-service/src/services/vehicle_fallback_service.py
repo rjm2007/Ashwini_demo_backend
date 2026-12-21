@@ -16,7 +16,7 @@ from sqlalchemy import text
 from ..config import settings
 from ..database import SessionLocal
 from ..services.llm_service import LlmService
-from .vehicle_values import clean_vehicle_text, clean_vehicle_year
+from .vehicle_values import clean_vehicle_text, clean_vehicle_year, year_has_vehicle_evidence
 from ..services.schema_extraction_service import _clean_text, _merge_section_extracts
 from ..services.ocr_service import OcrService
 from ..services.strategic_chunker import parse_vin_chassis_from_text
@@ -147,11 +147,21 @@ def _parse_sequence_labels(text: str) -> dict:
     return vehicle
 
 
-def _ocr_supplement_text(s3_path: str | None) -> str:
+def _docling_text_is_sufficient(structured: dict, readable: str) -> tuple[bool, float]:
+    """Docling already OCRs every page (force_ocr). Only a sparse result (scanned pages
+    Docling could not read) is worth a second OCR pass."""
+    pages = structured.get("pages_text") or []
+    n_pages = len(pages) or int(structured.get("page_count") or 0) or 1
+    chars = sum(len(p.get("text") or "") for p in pages) if pages else len(readable or "")
+    per_page = chars / n_pages
+    return per_page >= settings.ocr_supplement_min_chars_per_page, round(per_page, 1)
+
+
+def _ocr_supplement_text(s3_path: str | None, document_id: str | None = None) -> str:
     if not s3_path:
         return ""
     try:
-        result = OcrService().run_ocr(s3_path)
+        result = OcrService().run_ocr(s3_path, document_id=document_id)
         pages = result.get("pages") or []
         return "\n".join(p.get("text", "") for p in pages if p.get("text"))
     except Exception as exc:
@@ -215,8 +225,13 @@ def _llm_vehicle_extract(document_id: str, doc_text: str) -> dict:
         prompt=full_prompt,
         system_message=(
             "Extract vehicle identification fields from warranty/invoice PDF text. "
-            "Return JSON only. Use evidence from the text; do not guess."
+            "Return JSON only. Use evidence from the text; do not guess. "
+            "A year inside an emission standard (EPA 2013), a brand or program name "
+            "(Premium 2000+), a copyright or revision date is NOT a model year. "
+            "Form labels (MAKE, MODEL, Engine, YEAR) are not values. Leave a field null when unsure."
         ),
+        stage="vehicle_fallback",
+        document_id=document_id,
     )
     try:
         return _parse_json(raw)
@@ -234,6 +249,26 @@ def _normalize_make(vehicle: dict) -> None:
         make_fw["value"] = "Volvo Truck"
 
 
+def _drop_untrusted_values(vehicle: dict, text: str) -> list[str]:
+    """Blank make/model that are form labels and years without model-year evidence."""
+    dropped: list[str] = []
+    for key in ("make", "model"):
+        fw = vehicle.get(key)
+        val = _fw_value(fw)
+        if val is not None and clean_vehicle_text(val) is None:
+            vehicle.pop(key, None)
+            dropped.append(f"{key}={val!r} (form label)")
+    fw = vehicle.get("model_year")
+    year = _fw_value(fw)
+    if year is not None:
+        make = clean_vehicle_text(_fw_value(vehicle.get("make")))
+        model = clean_vehicle_text(_fw_value(vehicle.get("model")))
+        if not year_has_vehicle_evidence(year, text, make, model):
+            vehicle.pop("model_year", None)
+            dropped.append(f"year={year!r} (no model-year evidence)")
+    return dropped
+
+
 def run_vehicle_fallback(
     document_id: str,
     structured: dict,
@@ -249,9 +284,14 @@ def run_vehicle_fallback(
         or _clean_text(structured.get("plain_text") or "")
     )
     ocr_extra = ""
-    ocr_extra = ""
+    text_ok, chars_per_page = _docling_text_is_sufficient(structured, readable)
+    ocr_skipped = None
     if not _VIN_RE.search(readable) and s3_path:
-        ocr_extra = _ocr_supplement_text(s3_path)
+        if text_ok:
+            ocr_skipped = f"skipped: docling text sufficient ({chars_per_page} chars/page)"
+        else:
+            ocr_extra = _ocr_supplement_text(s3_path, document_id=document_id)
+            ocr_skipped = None if ocr_extra else "ran, no extra text"
 
     doc_text = _build_document_text(structured, ocr_extra)
     scan_text = "\n".join(filter(None, [readable, structured.get("tables_text") or "", ocr_extra]))
@@ -296,6 +336,7 @@ def run_vehicle_fallback(
             _merge_section_extracts("document", llm_result["document"], document_hdr)
 
     _normalize_make(vehicle)
+    dropped = _drop_untrusted_values(vehicle, scan_text)
 
     required_missing = not _has_required_fields(vehicle, document_type)
     _persist(document_id, vehicle, document_hdr, document_type, required_missing)
@@ -312,6 +353,9 @@ def run_vehicle_fallback(
 
     return {
         "sources": sources,
+        "ocr_supplement": ("ran" if ocr_extra else (ocr_skipped or "not needed (VIN in text)")),
+        "chars_per_page": chars_per_page,
+        "dropped_untrusted": dropped,
         "required_missing": required_missing,
         "vin": _fw_value(vehicle.get("vin")),
         "chassis_id": _fw_value(vehicle.get("chassis_id")),

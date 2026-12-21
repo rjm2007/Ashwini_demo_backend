@@ -1,8 +1,9 @@
-import { IsObject, IsOptional, IsString, IsUUID, MinLength } from "class-validator";
+import { IsObject, IsOptional, IsString, IsUUID, MaxLength, MinLength } from "class-validator";
 
 export class SendMessageDto {
   @IsString()
   @MinLength(2)
+  @MaxLength(4000)
   content!: string;
 
   // Required in practice (the service refuses a message without it, with a friendly
@@ -11,6 +12,7 @@ export class SendMessageDto {
   @IsUUID()
   documentId?: string;
 
+  // Only known keys are kept, with size caps: see sanitizeChatContext.
   @IsOptional()
   @IsObject()
   context?: Record<string, unknown>;

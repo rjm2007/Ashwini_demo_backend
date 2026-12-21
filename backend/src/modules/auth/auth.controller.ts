@@ -11,9 +11,10 @@ export class AuthController {
   // Necessarily anonymous — this is where callers obtain a token.
   @Public()
   @Post("login")
-  async login(@Body() dto: LoginDto) {
-    // This function handles login and returns token plus user profile.
-    return this.authService.login(dto.email, dto.password);
+  async login(@Body() dto: LoginDto, @Req() req: Request) {
+    // Rate-limited per client address + email (see LoginRateLimiter).
+    const ip = req.ip || req.socket?.remoteAddress || "unknown";
+    return this.authService.login(dto.email, dto.password, ip);
   }
 
   @Get("me")

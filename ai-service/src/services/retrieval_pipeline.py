@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue
@@ -12,7 +13,7 @@ from ..config import settings
 from ..query.metadata_filter import qdrant_filters_from_metadata
 from .coverage_row_parser import parse_chunk_structured_meta
 from .qdrant_service import QdrantService
-from .reranker_service import is_list_or_filter_question, rerank_points
+from .reranker_service import boost_table_chunks, is_list_or_filter_question, rerank_points
 from .retrieval_utils import (
     dedupe_search_results,
     expand_parents_for_reasoning,
@@ -24,6 +25,11 @@ from .structured_query_engine import apply_structured_filters, is_structured_que
 from .warranty_code_utils import enrich_metadata_with_codes, extract_warranty_codes
 
 logger = logging.getLogger("retrieval_pipeline")
+
+# When retrieval is pinned to ONE document the candidate pool is small (one PDF), and hybrid
+# RRF + the lexical boost already order it well; the LLM reranker then mostly adds 2-4 s.
+# Env override: SKIP_RERANK_WHEN_PINNED=0 turns the LLM reranker back on for pinned searches.
+SKIP_RERANK_WHEN_PINNED = os.environ.get("SKIP_RERANK_WHEN_PINNED", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _sparse_query_text(question: str, metadata: dict) -> str:
@@ -101,10 +107,12 @@ def _hybrid_fetch(
     qdrant = QdrantService()
     dense_query = (metadata.get("rewritten_query") or question).strip()
     client = get_openai_client()
-    embedding = client.embeddings.create(
+    emb_resp = client.embeddings.create(
         model="text-embedding-3-small",
         input=[dense_query],
-    ).data[0].embedding
+    )
+    embedding = emb_resp.data[0].embedding
+    _record_query_embedding_cost(emb_resp)
 
     sparse_text = _sparse_query_text(question, metadata)
     if sparse_heavy:
@@ -121,6 +129,19 @@ def _hybrid_fetch(
             prefetch_limit=fetch_k,
         )
     return qdrant.legacy_search(embedding, filters, fetch_k)
+
+
+def _record_query_embedding_cost(resp) -> None:
+    """Query embeddings were never in cost_events; record them (tagged with the request's session/defect)."""
+    try:
+        from .cost_tracker import record_cost
+        usage = getattr(resp, "usage", None)
+        tokens = getattr(usage, "prompt_tokens", None) or getattr(usage, "total_tokens", None)
+        if tokens:
+            record_cost(stage="query_embedding", provider="openai",
+                        model="text-embedding-3-small", input_tokens=int(tokens), output_tokens=0)
+    except Exception as exc:  # cost tracking must never break retrieval
+        logger.warning("query embedding cost not recorded: %s", exc)
 
 
 def _point_key(pt) -> str:
@@ -230,7 +251,11 @@ def retrieve_with_pipeline(
         all_points = _table_neighbor_expansion(all_points, qdrant, filters)
 
     all_points = rerank_with_lexical_boost(all_points, question, metadata)
-    all_points = rerank_points(question, all_points, metadata, list_mode=list_mode)
+    if SKIP_RERANK_WHEN_PINNED and filters.get("documentId"):
+        all_points = boost_table_chunks(all_points, list_mode)
+        trace["steps"].append({"llm_rerank": "skipped (pinned to one document)"})
+    else:
+        all_points = rerank_points(question, all_points, metadata, list_mode=list_mode)
     if list_mode:
         # Enumeration questions need every row of a coverage table, not top-k.
         all_points = dedupe_search_results(all_points, max(top_k, 40), max_per_doc_page=40)

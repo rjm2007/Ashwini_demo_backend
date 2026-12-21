@@ -77,6 +77,10 @@ export class DocumentEntity {
   @Column({ name: "duplicate_of", type: "uuid", nullable: true })
   duplicateOf?: string | null;
 
+  /** Where an archived document came from; restore puts it back there (migration 013). */
+  @Column({ name: "archived_from", type: "text", nullable: true })
+  archivedFrom?: string | null;
+
   @CreateDateColumn({ name: "uploaded_at" })
   uploadedAt!: Date;
 

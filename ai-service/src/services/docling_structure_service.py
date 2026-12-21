@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,19 +18,37 @@ from ..config import settings
 
 logger = logging.getLogger("docling_structure")
 
+# One Docling conversion at a time for the whole process. Docling holds 2-3 GB while
+# converting; two parallel conversions (2 ingest workers) can exhaust a 4 GB host.
+_CONVERT_LOCK = threading.BoundedSemaphore(1)
+
 _HEADING_LABELS = frozenset({
     "title", "section_header", "page_header", "caption", "footnote",
 })
 
 
 def parse_structured(pdf_bytes: bytes) -> dict[str, Any]:
-    """Send PDF bytes to docling-serve; return pages_text, tree, md, etc."""
+    """Send PDF bytes to docling-serve; return pages_text, tree, md, etc.
+
+    Short PDFs: one full-OCR call (unchanged). Long PDFs: page batches (see
+    plan_batches) merged back into one Docling document, so Docling's memory
+    does not grow with the page count.
+    """
     with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
         tmp.write(pdf_bytes)
         tmp_path = Path(tmp.name)
 
     try:
-        raw = _convert_pdf(tmp_path)
+        plan = plan_batches(pdf_bytes)
+        if len(plan) == 1 and plan[0]["full"]:
+            raw = _convert_with_retry(tmp_path)
+        else:
+            raws = []
+            for b in plan:
+                logger.info("[docling] batch pages %s-%s (%s)", b["start"], b["end"], "ocr" if b["ocr"] else "text layer")
+                raws.append(_convert_with_retry(tmp_path, page_range=(b["start"], b["end"]), force_ocr=b["ocr"]))
+            raw = _merge_raw(raws)
+            raws.clear()
         structured = _extract_structure(raw)
         readable = _extract_readable_text(raw)
         return {
@@ -37,9 +59,136 @@ def parse_structured(pdf_bytes: bytes) -> dict[str, Any]:
             "plain_text": readable or _extract_plain_text(raw),
             "md_content": _extract_markdown(raw),
             "full_texts": _extract_full_texts(raw),
+            "docling_batches": [{k: b[k] for k in ("start", "end", "ocr")} for b in plan],
         }
     finally:
         tmp_path.unlink(missing_ok=True)
+        _release_docling_models()
+
+
+def _release_docling_models() -> None:
+    """Ask docling-serve to drop its loaded converters after each document.
+
+    Docling keeps ~0.3-0.6 GB of per-run state after a conversion; on a 4 GB host
+    that headroom matters to the other containers. The models reload on the next
+    document (a few seconds). Best effort: a failure here never fails a parse.
+    """
+    try:
+        url = f"{settings.docling_serve_url.rstrip('/')}/v1/clear/converters"
+        requests.get(url, timeout=30)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.info("[docling] clear converters skipped: %s", exc)
+
+
+def _wait_healthy(max_wait_s: float = 240.0) -> bool:
+    deadline = time.monotonic() + max_wait_s
+    while time.monotonic() < deadline:
+        if check_health().get("ok"):
+            return True
+        time.sleep(5)
+    return False
+
+
+def _convert_with_retry(pdf_path: Path, **kwargs) -> dict:
+    """One retry when docling-serve dropped the connection (crash/restart):
+    wait until it is healthy again, then resend the same pages."""
+    try:
+        return _convert_pdf(pdf_path, **kwargs)
+    except requests.ConnectionError as exc:
+        logger.warning("[docling] connection lost (%s); waiting for docling to come back", exc)
+        if not _wait_healthy():
+            raise
+        return _convert_pdf(pdf_path, **kwargs)
+
+
+def _page_text_chars(pdf_bytes: bytes) -> list[int]:
+    """Characters in each page's own text layer (0 for scanned pages)."""
+    import pymupdf
+
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        out = []
+        for page in doc:
+            t = page.get_text("text") or ""
+            # A broken text layer (replacement chars / control bytes) counts as no text.
+            bad = sum(1 for c in t if c == "\ufffd" or (ord(c) < 32 and c not in "\n\r\t"))
+            out.append(0 if bad > max(5, len(t) // 20) else len(t.strip()))
+        return out
+    finally:
+        doc.close()
+
+
+def plan_batches(pdf_bytes: bytes) -> list[dict]:
+    """Split a PDF into Docling calls.
+
+    <= docling_single_call_max_pages: one call over the whole file with force_ocr
+    (the behaviour every short warranty was validated with). Longer: consecutive
+    pages with a usable text layer are converted from that layer without OCR
+    (docling_batch_pages_text per call); pages without one are OCR'd
+    (docling_batch_pages_ocr per call).
+    """
+    try:
+        chars = _page_text_chars(pdf_bytes)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning("[docling] page text probe failed (%s); single call", exc)
+        return [{"start": 1, "end": 0, "ocr": True, "full": True}]
+    n = len(chars)
+    if n <= settings.docling_single_call_max_pages:
+        return [{"start": 1, "end": n, "ocr": True, "full": True}]
+    plan: list[dict] = []
+    for i, c in enumerate(chars, start=1):
+        ocr = c < settings.docling_text_layer_min_chars
+        limit = settings.docling_batch_pages_ocr if ocr else settings.docling_batch_pages_text
+        last = plan[-1] if plan else None
+        if last and last["ocr"] == ocr and last["end"] - last["start"] + 1 < limit:
+            last["end"] = i
+        else:
+            plan.append({"start": i, "end": i, "ocr": ocr, "full": False})
+    return plan
+
+
+_REF_RE = re.compile(r'"#/(texts|tables|pictures|groups|key_value_items|form_items)/(\d+)"')
+_MERGE_KINDS = ("texts", "tables", "pictures", "groups", "key_value_items", "form_items")
+
+
+def _merge_raw(raws: list[dict]) -> dict:
+    """Merge per-batch docling-serve responses into one response-shaped dict.
+
+    Item lists are concatenated and every "#/<kind>/<n>" reference is shifted by
+    the items already merged, so self_refs, parents and body children stay valid.
+    Page numbers are absolute in page_range output, so they are kept as they are.
+    """
+    merged: dict = {k: [] for k in _MERGE_KINDS}
+    merged["body"] = {"self_ref": "#/body", "children": [], "label": "unspecified", "name": "_root_"}
+    merged["pages"] = {}
+    mds, txts, secs = [], [], 0.0
+    schema_name = None
+    for raw in raws:
+        doc = _unwrap_document(raw)
+        schema_name = schema_name or doc.get("schema_name")
+        offsets = {k: len(merged[k]) for k in _MERGE_KINDS}
+
+        def shift(m: re.Match) -> str:
+            return f'"#/{m.group(1)}/{int(m.group(2)) + offsets[m.group(1)]}"'
+
+        part = json.loads(_REF_RE.sub(shift, json.dumps({k: doc.get(k) or [] for k in _MERGE_KINDS}
+                                                         | {"body": doc.get("body") or {}})))
+        for k in _MERGE_KINDS:
+            merged[k].extend(part[k])
+        merged["body"]["children"].extend((part["body"] or {}).get("children") or [])
+        if isinstance(doc.get("pages"), dict):
+            merged["pages"].update(doc["pages"])
+        d = raw.get("document") if isinstance(raw.get("document"), dict) else {}
+        mds.append(d.get("md_content") or "")
+        txts.append(d.get("text_content") or "")
+        secs += float(raw.get("processing_time") or 0)
+    merged["schema_name"] = schema_name
+    return {
+        "document": {"json_content": merged, "md_content": "\n\n".join(m for m in mds if m),
+                     "text_content": "\n\n".join(t for t in txts if t)},
+        "status": "success" if all((r.get("status") or "success") == "success" for r in raws) else "partial_success",
+        "processing_time": secs,
+    }
 
 
 def check_health() -> dict:
@@ -55,22 +204,34 @@ def check_health() -> dict:
     return {"ok": False, "error": f"Not reachable at {base}"}
 
 
-def _convert_pdf(pdf_path: Path) -> dict:
+def convert_pages_text(pdf_path: Path) -> list[dict]:
+    """Per-page text ([{page, text}]) from docling-serve /v1/convert/file (OCR tier)."""
+    return _build_pages_text_with_tables(_convert_pdf(pdf_path))
+
+
+def _convert_pdf(pdf_path: Path, page_range: tuple[int, int] | None = None, force_ocr: bool = True) -> dict:
     url = f"{settings.docling_serve_url.rstrip('/')}/v1/convert/file"
-    logger.info("[docling] Sending %s to %s", pdf_path.name, url)
+    logger.info("[docling] Sending %s to %s pages=%s force_ocr=%s", pdf_path.name, url, page_range or "all", force_ocr)
     form = [
         ("from_formats", "pdf"),
         ("to_formats", "json"),
         ("to_formats", "md"),
         ("to_formats", "text"),
-        ("do_ocr", "true"),
-        ("force_ocr", "true"),
+        # Text-layer batches skip OCR entirely; OCR batches OCR the whole page.
+        ("do_ocr", "true" if force_ocr else "false"),
+        ("force_ocr", "true" if force_ocr else "false"),
         ("table_mode", "fast"),
         ("do_table_structure", "true"),
         ("pdf_backend", "docling_parse"),
         ("abort_on_error", "false"),
+        # Picture crops are never used downstream (markdown uses placeholders);
+        # generating them costs memory on picture-heavy manuals.
+        ("include_images", "false"),
+        ("image_export_mode", "placeholder"),
     ]
-    with pdf_path.open("rb") as f:
+    if page_range:
+        form += [("page_range", str(page_range[0])), ("page_range", str(page_range[1]))]
+    with _CONVERT_LOCK, pdf_path.open("rb") as f:
         r = requests.post(
             url,
             files=[("files", (pdf_path.name, f, "application/pdf"))],

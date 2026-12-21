@@ -22,3 +22,5 @@ logs/
 # OS
 .DS_Store
 Thumbs.db
+# Local backups (scripts/backup.sh)
+backups/

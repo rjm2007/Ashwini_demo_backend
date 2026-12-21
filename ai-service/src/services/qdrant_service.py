@@ -172,8 +172,11 @@ class QdrantService:
                     )
                 )
 
+        # Batches keep each request well under Qdrant's 32 MB request limit
+        # (a 100-page PDF gives several hundred 1536-float points).
+        for start in range(0, len(points), 128):
+            self.client.upsert(collection_name=self.collection, points=points[start:start + 128], wait=True)
         if points:
-            self.client.upsert(collection_name=self.collection, points=points)
             logger.info("Upserted %d points for doc %s (hybrid=%s)", len(points), document_id, self.hybrid)
 
     def _build_filter(self, filters: dict | None) -> Filter:
@@ -272,3 +275,20 @@ class QdrantService:
             exact=True,
         )
         return counted.count
+
+    def update_vehicle_payload(self, document_id: str, payload: dict) -> int:
+        """Overwrite vehicle fields on every point of a document. Returns the point count."""
+        document_filter = Filter(
+            must=[FieldCondition(key="documentId", match=MatchValue(value=document_id))]
+        )
+        counted = self.client.count(
+            collection_name=self.collection, count_filter=document_filter, exact=True
+        ).count
+        if counted:
+            self.client.set_payload(
+                collection_name=self.collection,
+                payload=payload,
+                points=document_filter,
+                wait=True,
+            )
+        return counted

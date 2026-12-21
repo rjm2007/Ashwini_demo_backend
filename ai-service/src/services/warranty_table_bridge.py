@@ -96,6 +96,25 @@ def _apply_group_periods(parsed: list[dict]) -> list[dict]:
     return out
 
 
+def build_raw_row(code: str, description: str, page: int = 1) -> dict:
+    """One raw coverage row from a code and its source description (validator repairs)."""
+    from .coverage_row_validator import ocr_normalize
+    from .coverage_table_parser import _parse_duration_distance
+
+    duration, distance = _parse_duration_distance(ocr_normalize(description))
+    return {
+        "coverage_id": code.upper(),
+        "coverage_name_raw": description,
+        "coverage_name": _short_name(description, code),
+        "coverage_hierarchy": None,
+        "coverage_type": None,
+        "coverage_period": _build_period(duration, distance),
+        "warranty_type": None,
+        "source_reference": {"page": page, "text_reference": description[:500]},
+        "confidence_score": 0.9,
+    }
+
+
 def table_rows_to_coverage_components(
     structured_tables: list[dict] | None,
     tables_text: str = "",

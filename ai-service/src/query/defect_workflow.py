@@ -7,6 +7,7 @@ import logging
 import re
 from datetime import datetime
 import uuid
+import time
 from pathlib import Path
 
 from sqlalchemy import text
@@ -19,6 +20,10 @@ from .retriever import retrieve_chunks
 from ..database import SessionLocal
 from ..services.llm_service import LlmService
 from .reasoner import _strip_citation_urls
+from . import defect_rules as rules
+from ..services.cost_tracker import set_cost_tags
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -289,8 +294,16 @@ def answer_defect_thread(
     document_id: str,
     context: dict | None,
     conversation_history: list[dict],
+    defect_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict:
     context = context or {}
+    # Cost attribution (TE-4/DB-8): every LLM/embedding cost in this request is tagged with the
+    # defect and the driver. The backend sends them in the body (or, failing that, the context).
+    set_cost_tags(
+        defect_id=defect_id or context.get("defectId") or context.get("defect_id"),
+        user_id=user_id or context.get("userId") or context.get("user_id"),
+    )
     target = question
     if not _looks_like_defect(question):
         active = context.get("activeDefect") or _recall_last_defect(conversation_history)
@@ -517,73 +530,6 @@ def _why_possible(e):
         return "your truck is over the mileage limit"
     return "we could not fully confirm eligibility"
 
-def _multi_user_message(reported_defect, interp_public, clause_results, excl, info_only):
-    component = interp_public.get("interpreted_component") or "issue"
-    real = [c for c in clause_results if not _is_secondary_result(c)]
-    primary = (real or clause_results)[0]
-    decision = "INFORMATION_ONLY" if info_only else primary["decision"]
-    heading = primary["warranty_heading"]
-    lines = [_verdict_header(decision), ""]
-
-    # 1) one plain sentence telling the user what this means
-    if info_only:
-        lines.append(
-            f"Your **{component}** problem looks like it falls under your **{heading}** coverage. "
-            f"To tell you for sure, add the truck's **purchase date** and **current mileage** in the "
-            f"fields just above the chat box, then send your question again."
-        )
-        return "\n".join(lines)
-    if decision == "COVERED":
-        lines.append(f"Good news — your **{component}** problem is **covered** under your **{heading}** coverage.")
-    elif decision == "POSSIBLY_COVERED":
-        lines.append(
-            f"Your **{component}** problem falls under your **{heading}** coverage, but "
-            f"{_why_possible(primary['asset_eligibility'])}, so it needs a quick review before it can be approved."
-        )
-    elif decision == "NOT_COVERED":
-        lines.append(f"Unfortunately, your **{component}** problem is **not covered** under this warranty.")
-
-    # 2) plain details
-    e = primary["asset_eligibility"]
-    lines.append("")
-    lines.append("**Here is why:**")
-    cov = _limits_phrase(e)
-    lines.append(f"- Your **{heading}** coverage lasts {cov}.")
-    truck = _truck_status_phrase(e)
-    if truck:
-        lines.append(f"- Your truck was {truck}.")
-    if decision == "COVERED":
-        lines.append("- Your truck is within the limits, so this repair should be covered. ✅")
-    elif decision == "POSSIBLY_COVERED":
-        lines.append("- A warranty reviewer should confirm this, or check whether you have an extended warranty. ⚠️")
-
-    # 3) other real coverage that may also apply
-    others = [c for c in real if c is not primary][:2]
-    if others:
-        lines.append("")
-        lines.append("**Other coverage that may also apply:**")
-        for c in others:
-            word = _confidence_word(c.get("context_confidence_score"))
-            verdict = c["decision"].replace("_", " ").lower()
-            lines.append(f"- Your **{c['warranty_heading']}** coverage ({verdict}, {word}).")
-
-    # 4) exclusion note (always shown)
-    ex = (excl.get("exclusions_checked") or [{}])[0]
-    if ex.get("exclusion_result") == "Strong exclusion found":
-        lines.append("")
-        lines.append(f"⚠️ **Exclusion found:** {ex.get('explanation', '')}")
-    else:
-        conf = int((ex.get("exclusion_confidence_score") or 0) * 100)
-        lines.append("")
-        lines.append(f"✅ **Exclusion check:** No exclusion found ({conf}%) — {ex.get('explanation', '')}")
-
-    # 5) small reference for staff (codes live here, not in the headline)
-    codes = ", ".join(str(c.get("coverage_id")) for c in (real or clause_results) if c.get("coverage_id"))
-    if codes:
-        lines.append("")
-        lines.append(f"_For warranty staff — coverage reference: {codes}_")
-    return "\n".join(lines)
-
 def _clause_context(reported_defect, row, document_id, llm):
     """Build the plain-language summary + why_matched + confidence for ONE clause."""
     chunks = retrieve_chunks(
@@ -596,11 +542,16 @@ def _clause_context(reported_defect, row, document_id, llm):
         __import__("json").dumps({
             "reported_defect": reported_defect,
             "warranty_heading": row.get("coverage_name"),
+            "coverage_area": " > ".join(str(v) for v in (
+                (row.get("coverage_hierarchy") or {}).get("system"),
+                (row.get("coverage_hierarchy") or {}).get("subsystem"),
+                (row.get("coverage_hierarchy") or {}).get("component_group"),
+            ) if v),
             "chunk_text": top.get("chunkText") or top.get("text") or (row.get("source_reference") or {}).get("text_reference", ""),
         }),
         _load_prompt("context_why_matched.txt"),
         stage="why_matched",
-        document_id=document_id,
+        timeout=_SHORT_CALL_TIMEOUT_S,
     )
     j = _parse_json(out)
     conf = j.get("context_confidence_score")
@@ -622,16 +573,175 @@ def _clause_quote(row: dict) -> str:
     return text[:400]
 
 
+
+
+# ---------------------------------------------------------------------------
+# Defect verdict
+# ---------------------------------------------------------------------------
+
+_DEFECT_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="defect")  # I/O-bound (OpenAI, Qdrant)
+# Per-request timeout for the short per-clause LLM calls (a hung request is retried, max 2x).
+_SHORT_CALL_TIMEOUT_S = float(__import__("os").environ.get("DEFECT_SHORT_CALL_TIMEOUT_SECONDS", "15"))
+# Total wait for the parallel exclusion + why_matched calls (env override).
+_PARALLEL_BUDGET_S = float(__import__("os").environ.get("DEFECT_PARALLEL_BUDGET_SECONDS", "45"))
+_MAX_CLAUSES = 4
+
+
+def _submit(fn, *args, **kwargs):
+    """Run in the pool with this request's contextvars (cost totals and cost tags)."""
+    ctx = contextvars.copy_context()
+    return _DEFECT_POOL.submit(ctx.run, fn, *args, **kwargs)
+
+
+def _row_group(row: dict) -> str:
+    h = row.get("coverage_hierarchy") or {}
+    grp = str(h.get("component_group") or "").strip().lower()
+    return f"{str(h.get('system') or '').lower()}/{grp}" if grp else ""
+
+
+def _row_system(row: dict) -> str:
+    h = row.get("coverage_hierarchy") or {}
+    return f"{str(h.get('system') or '').lower()}/{str(h.get('subsystem') or '').lower()}"
+
+
+def _add_specific_rows(matched: list[dict], all_rows: list[dict], terms: dict, interp: dict) -> list[dict]:
+    """Rows whose NAME names the failed part join the candidates even when the hierarchy
+    matcher ranked a broad group instead (e.g. 'Gaskets and Wheel Seals' vs 'Rear Axle')."""
+    have = {str(r.get("coverage_id")) for r in matched}
+    best_matched = max([rules.name_specificity(r, terms) for r in matched] or [0.0])
+    systems = {str(t.get("system") or "").lower() for t in (interp.get("candidate_targets") or [])}
+    out = list(matched)
+    for r in all_rows:
+        if str(r.get("coverage_id")) in have or _is_secondary_row(r):
+            continue
+        spec = rules.name_specificity(r, terms)
+        if spec < 1.0:
+            continue
+        sys_ok = str((r.get("coverage_hierarchy") or {}).get("system") or "").lower() in systems
+        if spec >= 2.0 or spec > best_matched or (sys_ok and spec >= best_matched):
+            rr = dict(r)
+            rr["_match_score"] = 0.5
+            out.append(rr)
+            have.add(str(r.get("coverage_id")))
+    return out
+
+
+def _excl_entry(result: str, score: float, explanation: str, heading: str | None = None,
+                page=None, quote: str | None = None) -> dict:
+    return {"warranty_heading": heading or "Warranty exclusions", "page_number": page,
+            "exclusion_confidence_score": round(float(score), 2), "exclusion_result": result,
+            "explanation": explanation, "quote": quote}
+
+
+def _mismatch_sentence(mm: dict) -> str:
+    return (f"This warranty is for **{mm['warranty_vehicle']}**, but " + " and ".join(mm["reasons"]) +
+            ". Please check you picked the warranty for your truck. If you did, a warranty reviewer will confirm.")
+
+
+def _verdict_message(decision, primary, real, component, note, exclusion, mismatch, cap, info_only):
+    lines = [_verdict_header(decision), ""]
+    heading = primary.get("warranty_heading") if primary else None
+    if mismatch:
+        lines.append("⚠️ **Wrong vehicle?** " + _mismatch_sentence(mismatch))
+        lines.append("")
+    if info_only and not mismatch:
+        lines.append(
+            f"Your **{component}** problem looks like it falls under your **{heading}** coverage. "
+            "To tell you for sure, add the truck's **purchase date** and **current mileage**, then ask again."
+        )
+        return "\n".join(lines)
+    if exclusion:
+        lines.append(f"Unfortunately, your **{component}** problem is **not covered**: the warranty excludes it.")
+        lines.append("")
+        lines.append(f"> \"{exclusion['quote']}\"")
+        if exclusion.get("reason"):
+            lines.append("")
+            lines.append(exclusion["reason"])
+    elif cap:
+        lines.append(f"Unfortunately, your **{component}** problem is **not covered**: this warranty ends at "
+                     f"**{int(cap['value']):,} total miles** and your truck is at "
+                     f"{int(primary['asset_eligibility'].get('current_mileage') or 0):,} miles.")
+        lines.append("")
+        lines.append(f"> \"{cap['quote']}\"")
+    elif primary is None or note == "not_listed":
+        lines.append(f"This warranty does not list your **{component}** problem among the parts it covers. "
+                     "If you believe it should be covered, a warranty reviewer can take a closer look.")
+        return "\n".join(lines)
+    elif decision == "COVERED":
+        lines.append(f"Good news — your **{component}** problem is **covered** under your **{heading}** coverage.")
+    elif decision == "POSSIBLY_COVERED" and note == "optional_plan":
+        lines.append(f"Your **{component}** problem is covered by the **{heading}** plan, which is an optional "
+                     "plan. It is covered only if this truck has that plan, so a reviewer should confirm.")
+    elif decision == "POSSIBLY_COVERED" and note and note.startswith("conflict:"):
+        lines.append(f"The coverage that names your **{component}** (**{heading}**) does not cover it any more, "
+                     f"but the broader **{note.split(':', 1)[1]}** coverage might. A warranty reviewer should decide.")
+    elif decision == "POSSIBLY_COVERED":
+        lines.append(f"Your **{component}** problem falls under your **{heading}** coverage, but "
+                     f"{_why_possible(primary['asset_eligibility'])}, so it needs a quick review before it can be approved.")
+    elif decision == "NOT_COVERED":
+        lines.append(f"Unfortunately, your **{component}** problem is **not covered** under this warranty.")
+    elif decision == "INFORMATION_ONLY" and not mismatch:
+        lines.append("We need a bit more information to decide.")
+
+    if primary is not None and not exclusion and not cap:
+        e = primary["asset_eligibility"]
+        lines.append("")
+        lines.append("**Here is why:**")
+        lines.append(f"- Your **{heading}** coverage lasts {_limits_phrase(e)}.")
+        truck = _truck_status_phrase(e)
+        if truck:
+            lines.append(f"- Your truck was {truck}.")
+        if primary.get("quote"):
+            lines.append(f"- The warranty says: \"{primary['quote'][:200]}\"")
+    others = [c for c in real if c is not primary][:2]
+    if others:
+        lines.append("")
+        lines.append("**Other coverage we checked:**")
+        for c in others:
+            verdict = c["decision"].replace("_", " ").lower()
+            tag = " (optional plan)" if c.get("_optional") else ""
+            lines.append(f"- **{c['warranty_heading']}**{tag}: {verdict}.")
+    codes = ", ".join(str(c.get("coverage_id")) for c in real if c.get("coverage_id"))
+    if codes:
+        lines.append("")
+        lines.append(f"_For warranty staff — coverage reference: {codes}_")
+    return "\n".join(lines)
+
+
+_NOT_LISTED_MAX_CONF = 0.5
+
+
+def _not_listed(real: list[dict]) -> bool:
+    """Only loosely related rows: none names the part, none is the defect's own subsystem
+    (an engine problem vs an 'Engine' row is never 'not listed'), and the model saw no real link."""
+    return bool(real) and all(float(c.get("_spec") or 0) < 1.0 and not c.get("_cat_match")
+                              and not c.get("_cx_unavailable") for c in real) and \
+        max(float(c.get("context_confidence_score") or 0) for c in real) < _NOT_LISTED_MAX_CONF
+
+
+def _category_match(row: dict, interp: dict) -> bool:
+    cat = str(interp.get("defect_category") or "").strip().lower()
+    if not cat:
+        return False
+    h = row.get("coverage_hierarchy") or {}
+    return cat in {str(h.get("subsystem") or "").strip().lower(), str(h.get("component_group") or "").strip().lower()}
+
+
+def _public_clause(c: dict) -> dict:
+    out = {k: v for k, v in c.items() if not k.startswith("_")}
+    out["name_specificity"] = c.get("_spec")
+    out["optional_plan"] = bool(c.get("_optional"))
+    out["excluded"] = bool(c.get("_excluded"))
+    return out
+
+
 def handle_defect_workflow(question, context, document_id, conversation_history):
-    import json as _json
     llm = LlmService()
     context = context or {}
     eligibility = context.get("eligibility") or {}
     reported_defect = question
-    # If this turn is a bare follow-up but we were called with the recalled defect, that recalled
-    # text is already in `question` (see route_specialized_query). Nothing else needed here.
 
-    # 1) resolve the document (chat is document-scoped)
+    # 1) resolve the document (always the chosen one)
     docs = resolve_documents_by_make_model_year(
         context.get("make"), context.get("model"), context.get("year"), document_id=document_id
     )
@@ -643,9 +753,8 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
     doc = docs[0]
     schema = doc.get("master_schema") or {}
     all_rows = _collect_rows(docs)
-    document_name = (schema.get("document") or {}).get("source_file") or doc.get("filename") or "Warranty Document"
 
-    # 2) build the asset (make/model/year from the document; date/mileage from the chat sidebar)
+    # 2) the asset: make/model/year from the document; date/mileage from the driver
     asset = {
         "make": (schema.get("asset_context") or {}).get("make") or (schema.get("applicability") or {}).get("make"),
         "model": (schema.get("asset_context") or {}).get("model"),
@@ -656,7 +765,11 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
         "_applicability": schema.get("applicability") or {},
     }
 
-    # 3) interpret the defect (plain-language component + failure type + category)
+    # The document's own text: exclusions and document-level caps. Loaded while the
+    # interpretation call runs.
+    text_future = _submit(rules.load_document_text, document_id)
+
+    # 3) interpret the defect
     interp = interpret_defect(reported_defect, asset, llm)
     interp_public = {
         "reported_defect": reported_defect,
@@ -664,55 +777,175 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
         "interpreted_failure_type": interp.get("interpreted_failure_type"),
         "defect_category": interp.get("defect_category"),
     }
+    component = interp_public.get("interpreted_component") or "issue"
+    terms = rules.component_terms(reported_defect, interp)
 
-    # 4) match the top clauses (matcher caps at 3 and requires system+subsystem)
+    # 4) candidate clauses: hierarchy match, system fallback, plus rows that NAME the part
     matched_rows = match_coverage_rows(all_rows, interp.get("candidate_targets") or [])
-    # 4b) safety net: if nothing matched, try a system-keyword fallback (rescues air conditioning, etc.)
     if not matched_rows:
         matched_rows = _name_fallback_match(reported_defect, interp, all_rows)
-    # 4c) put real component coverage ABOVE secondary benefits (towing / roadside / rental / info)
-    matched_rows.sort(key=lambda r: (_is_secondary_row(r), -(r.get("_match_score") or 0.0)))
-    matched_rows = matched_rows[:3]
+    matched_rows = _add_specific_rows(matched_rows, all_rows, terms, interp)
+    for r in matched_rows:
+        r["_spec"] = rules.name_specificity(r, terms)
+        r["_optional"] = rules.is_optional_row(r, schema)
+    matched_rows.sort(key=lambda r: (_is_secondary_row(r), -float(r.get("_spec") or 0),
+                                     -float(r.get("_match_score") or 0), str(r.get("coverage_id"))))
+    matched_rows = matched_rows[:_MAX_CLAUSES]
+    real_rows = [r for r in matched_rows if not _is_secondary_row(r)]
 
-    # 5) defect-level exclusion check (wear / accident / misuse). Shared across clauses.
+    try:
+        doc_text = text_future.result(timeout=20)
+    except Exception:
+        doc_text = ""
+
+    # 5) wrong vehicle, document-level mileage cap
+    mismatch = rules.vehicle_mismatch(reported_defect, interp, schema, doc)
+    cap = rules.applicable_cap(rules.find_mileage_caps(doc_text, schema), reported_defect)
+    try:
+        cur_miles = int(float(str(eligibility.get("current_mileage")).replace(",", ""))) \
+            if eligibility.get("current_mileage") not in (None, "") else None
+    except ValueError:
+        cur_miles = None
+    cap_hit = cap if (cap and cur_miles is not None and cur_miles > int(cap["value"])) else None
+
+    # 6) exclusions from the warranty's own text + why_matched per clause, in parallel
+    passages = rules.exclusion_passages(doc_text, schema, terms)
+    excl_future = _submit(rules.check_exclusions_llm, reported_defect, interp, real_rows,
+                          passages, llm, _load_prompt)
+    cx_futures = [_submit(_clause_context, reported_defect, row, document_id, llm) for row in matched_rows]
+    # Bounded waits: a slow or rate-limited OpenAI call must not push the whole defect past the
+    # backend's 120 s timeout. On timeout: no exclusion found (said so) / a neutral explanation.
+    deadline = time.monotonic() + _PARALLEL_BUDGET_S
+    excl_timed_out = False
+    try:
+        llm_excl = excl_future.result(timeout=max(1.0, deadline - time.monotonic()))
+    except Exception as exc:
+        logger.warning("exclusion check unavailable (%s); continuing without it", type(exc).__name__)
+        llm_excl = {"excluded": False, "scope": None, "coverage_ids": [], "quote": None, "reason": None, "confidence": 0.0}
+        excl_timed_out = True
+    cxs = []
+    for row, f in zip(matched_rows, cx_futures):
+        try:
+            cxs.append(f.result(timeout=max(1.0, deadline - time.monotonic())))
+        except Exception as exc:
+            logger.warning("why_matched unavailable for %s (%s)", row.get("coverage_id"), type(exc).__name__)
+            cxs.append({"page_number": (row.get("source_reference") or {}).get("page"),
+                        "chunk_id": f"{document_id}-CHUNK-{row.get('coverage_id')}",
+                        "matched_context_summary": "", "why_matched": "",
+                        # unknown strength: weak for a row that does not name the part (goes to
+                        # review, never a confident COVERED), neutral for one that does
+                        "context_confidence_score": 0.6 if float(row.get("_spec") or 0) >= 1.0 else 0.45,
+                        "_unavailable": True})
+
     doc_excl, _ = _load_doc_exclusions(document_id)
-    excl = _check_exclusions(interp, doc_excl)
-    strong_exclusion = excl.get("strong_exclusion") is True
+    legacy = _check_exclusions(interp, doc_excl)  # wear / accident flags from the interpretation
+    global_excl = None
+    if llm_excl.get("excluded") and llm_excl.get("scope") == "all":
+        global_excl = llm_excl
+    elif legacy.get("strong_exclusion"):
+        first = legacy["exclusions_checked"][0]
+        global_excl = {"excluded": True, "scope": "all", "coverage_ids": [],
+                       "quote": first.get("warranty_heading"), "reason": first.get("explanation"),
+                       "confidence": first.get("exclusion_confidence_score") or 0.9,
+                       "page": first.get("page_number")}
+    scoped_ids = set(llm_excl.get("coverage_ids") or []) if (llm_excl.get("excluded") and llm_excl.get("scope") == "coverages") else set()
+    if scoped_ids:
+        # The same coverage often appears twice (schedule row + quick-reference row): an exclusion
+        # written under one applies to its twin with the same component group.
+        groups = {_row_group(r) for r in real_rows if str(r.get("coverage_id")) in scoped_ids} - {""}
+        scoped_ids |= {str(r.get("coverage_id")) for r in real_rows if _row_group(r) in groups}
+    excl_any = global_excl or (llm_excl if scoped_ids else None)
+    excl_page = None
+    if excl_any and excl_any.get("quote"):
+        excl_page = excl_any.get("page") or rules.quote_page(excl_any["quote"], document_id)
+    if excl_any:
+        exclusions_checked = [_excl_entry("Strong exclusion found", excl_any.get("confidence") or 0.9,
+                                          excl_any.get("reason") or "The warranty excludes this.",
+                                          heading="Warranty exclusion", page=excl_page,
+                                          quote=excl_any.get("quote"))]
+    elif excl_timed_out:
+        exclusions_checked = [_excl_entry("Exclusion check unavailable", 0.0,
+                                          "We could not check this warranty's exclusion list right now; a reviewer should confirm.")]
+    else:
+        exclusions_checked = [_excl_entry("No strong exclusion found", 0.6 if passages else 0.4,
+                                          "We checked this warranty's exclusion list and found nothing that names this problem."
+                                          if passages else "This warranty's text has no exclusion list we could check.")]
 
-    # 6) INFORMATION ONLY: warranty has limits but no date AND no mileage
+    no_inputs = not eligibility.get("purchase_date") and not eligibility.get("current_mileage")
     has_limited = any(((r.get("coverage_period") or {}).get("duration_months") is not None or
                        (r.get("coverage_period") or {}).get("mileage_limit") is not None) for r in matched_rows)
-    no_inputs = not eligibility.get("purchase_date") and not eligibility.get("current_mileage")
+    info_only = has_limited and no_inputs and not global_excl and not cap_hit
 
-    # 7) no clause matched at all — tell the user what IS covered (plain language)
-    if not matched_rows:
-        covered_systems = sorted({
-            str((r.get("coverage_hierarchy") or {}).get("system") or r.get("coverage_type") or "").strip()
-            for r in all_rows
-        } - {""})
-        systems_text = ", ".join(s.lower() for s in covered_systems) or "the listed components"
-        return {"responseType": "answer",
-                "answer": ("ℹ️ **This warranty does not appear to cover that problem.**\n\n"
-                           f"This warranty covers: {systems_text}. "
-                           "If you believe this should be covered, a warranty reviewer can take a closer look."),
+    # 7) nothing in the coverage list matched (TE-10: an explicit decision, never NULL)
+    if not real_rows and not matched_rows:
+        if global_excl:
+            decision, conf = "NOT_COVERED", rules.calibrate_confidence("NOT_COVERED", {}, [], None, global_excl, None, False)
+            clause = {"rank": 1, "coverage_id": "exclusion", "warranty_heading": "Warranty exclusion",
+                      "coverage_type": "Exclusion", "context_confidence_score": conf,
+                      "matched_context_summary": "", "why_matched": global_excl.get("reason") or "",
+                      "page_number": excl_page, "chunk_id": None, "decision": "NOT_COVERED",
+                      "asset_eligibility": {}, "explanation": "The warranty explicitly excludes this.",
+                      "document_id": document_id, "quote": global_excl.get("quote"), "bbox": None}
+            clauses = [clause]
+            answer = _verdict_message("NOT_COVERED", None, [], component, None, global_excl, None, None, False)
+        else:
+            covered_systems = sorted({
+                str((r.get("coverage_hierarchy") or {}).get("system") or r.get("coverage_type") or "").strip()
+                for r in all_rows if not _is_secondary_row(r)
+            } - {""})
+            systems_text = ", ".join(s.lower() for s in covered_systems) or "the listed components"
+            decision, conf, clauses = "NOT_COVERED", 0.6, []
+            answer = ("❌ **Not covered: this part is not listed in the warranty.**\n\n"
+                      f"This warranty covers: {systems_text}. Your **{component}** problem does not match any of them. "
+                      "If you believe it should be covered, a warranty reviewer can take a closer look.")
+        if mismatch:
+            decision, conf = "INFORMATION_ONLY", 0.4
+            answer = _verdict_header(decision) + "\n\n⚠️ **Wrong vehicle?** " + _mismatch_sentence(mismatch) + "\n\n" + answer
+        return {"responseType": "multi_decision", "request_id": _request_id(),
+                "primary_decision": decision, "coverageDecision": decision,
+                "overall_confidence_score": conf, "confidence": conf,
                 "defect_interpretation": interp_public,
-                "evidence": [], "confidence": 0.35, "filters": {},
-                "context": {**context, "activeDefect": reported_defect}}
+                "asset": {k: asset.get(k) for k in ("make", "model", "model_year", "vin", "purchase_date", "current_mileage")},
+                "exclusions_checked": exclusions_checked, "vehicle_mismatch": mismatch,
+                "clause_results": clauses, "user_message": answer, "answer": answer,
+                "evidence": [], "filters": {},
+                "context": {**context, "activeDefect": reported_defect,
+                            "lastResult": {"reported_defect": reported_defect, "primary_decision": decision,
+                                           "clause_results": [], "exclusions_checked": exclusions_checked}}}
 
-    # 8) build ONE result per matched clause (answer ALL of them)
+    # 8) one result per clause
     clause_results = []
-    for rank, row in enumerate(matched_rows, start=1):
-        cx = _clause_context(reported_defect, row, document_id, llm)
-        if has_limited and no_inputs:
-            elig = compute_clause_eligibility(row, asset)   # most fields null
+    for row, cx in zip(matched_rows, cxs):
+        elig = compute_clause_eligibility(row, asset)
+        if info_only:
             decision = "INFORMATION_ONLY"
         else:
-            elig = compute_clause_eligibility(row, asset)
-            decision = decide_one_clause(elig, cx["context_confidence_score"], strong_exclusion)
+            # A row whose NAME names the failed part is not a "weak match", whatever the
+            # explanation model scored; the weak-match downgrade is for loosely related rows.
+            match_conf = cx["context_confidence_score"]
+            if float(row.get("_spec") or 0) >= 1.0:
+                match_conf = max(match_conf, 0.6)
+            decision = decide_one_clause(elig, match_conf, bool(global_excl))
+        excluded_here = str(row.get("coverage_id")) in scoped_ids
+        if excluded_here:
+            decision = "NOT_COVERED"
+        if cap_hit:
+            elig["document_mileage_cap"] = int(cap_hit["value"])
+            elig["document_mileage_cap_quote"] = cap_hit["quote"]
+            if not info_only:
+                decision = "NOT_COVERED"
+        if mismatch and decision == "COVERED":
+            decision = "POSSIBLY_COVERED"
+        if excluded_here or global_excl:
+            explanation = f"Excluded by the warranty: \"{(excl_any or {}).get('quote')}\""
+        elif cap_hit:
+            explanation = f"This warranty ends at {int(cap_hit['value']):,} total miles."
+        else:
+            explanation = _clause_explanation(decision, row, elig, interp_public, cx["context_confidence_score"])
         clause_results.append({
-            "rank": rank,
+            "rank": 0,
             "coverage_id": row.get("coverage_id"),
-            "warranty_heading": row.get("coverage_name"),     # PLAIN LANGUAGE label (not the code)
+            "warranty_heading": row.get("coverage_name"),
             "coverage_type": row.get("coverage_type"),
             "context_confidence_score": cx["context_confidence_score"],
             "matched_context_summary": cx["matched_context_summary"],
@@ -721,40 +954,80 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
             "chunk_id": cx["chunk_id"],
             "decision": decision,
             "asset_eligibility": elig,
-            "explanation": _clause_explanation(decision, row, elig, interp_public,
-                                               cx["context_confidence_score"]),
-            # Evidence for the "view in PDF" panel: the exact source text and, for
-            # parsed tables, where it sits on the page (PDF points, Docling bbox).
+            "explanation": explanation,
             "document_id": document_id,
             "quote": _clause_quote(row),
             "bbox": (row.get("source_reference") or {}).get("bbox"),
+            "_spec": row.get("_spec"), "_optional": row.get("_optional"), "_excluded": excluded_here,
+            "_match_score": row.get("_match_score"), "_system": _row_system(row),
+            "_pos_conflict": rules.position_conflict(row, terms),
+            "_cat_match": _category_match(row, interp),
+            "_cx_unavailable": bool(cx.get("_unavailable")),
         })
 
-    # sort by confidence, re-rank
-    clause_results.sort(key=lambda c: c["context_confidence_score"], reverse=True)
-    for i, c in enumerate(clause_results, start=1):
-        c["rank"] = i
+    # 9) the headline verdict: deterministic, from the applicable component clauses
+    real = [c for c in clause_results if not _is_secondary_result(c)] or clause_results
+    note = None
+    if global_excl:
+        primary = sorted(real, key=rules._clause_sort_key)[0]
+        overall = "NOT_COVERED"
+    elif scoped_ids and all(c.get("_excluded") for c in real):
+        primary = sorted(real, key=rules._clause_sort_key)[0]
+        overall = "NOT_COVERED"
+    elif _not_listed(real):
+        # Only loosely related rows matched (no row names the part and the model saw no real
+        # link): the part is not in this warranty's coverage list (TE-10, e.g. a sunroof motor).
+        primary = sorted(real, key=rules._clause_sort_key)[0]
+        overall, note = "NOT_COVERED", "not_listed"
+        for c in real:
+            if c["decision"] != "NOT_COVERED":
+                c["decision"] = "NOT_COVERED"
+                c["explanation"] = "Only loosely related to your problem; this coverage does not name that part."
+    else:
+        overall, primary, note = rules.choose_headline(real)
+    if cap_hit:
+        overall = "NOT_COVERED"
+    if info_only:
+        overall = "INFORMATION_ONLY"
+    if mismatch:
+        overall = "INFORMATION_ONLY"
+    exclusion_for_msg = excl_any if (global_excl or (primary.get("_excluded") and overall == "NOT_COVERED")) else None
+    if note == "excluded":
+        note = None
+    conf = rules.calibrate_confidence(overall, primary, real, note,
+                                      exclusion_for_msg, mismatch, bool(cap_hit))
+    if note == "not_listed":
+        conf = 0.6
+    if excl_timed_out:
+        conf = min(conf, 0.7)  # the exclusion list was not checked
 
-    # 9) overall summary — the VERDICT comes from real component coverage, not a towing/info benefit
-    real_results = [c for c in clause_results if not _is_secondary_result(c)]
-    primary = (real_results or clause_results)[0]
-    overall_decision = "INFORMATION_ONLY" if (has_limited and no_inputs) else primary["decision"]
-    user_message = _multi_user_message(reported_defect, interp_public, clause_results, excl, has_limited and no_inputs)
+    rest = sorted([c for c in clause_results if c is not primary],
+                  key=lambda c: (_is_secondary_result(c),) + rules._clause_sort_key(c))
+    ordered = [primary] + rest
+    for i, c in enumerate(ordered, start=1):
+        c["rank"] = i
+    real_ordered = [c for c in ordered if not _is_secondary_result(c)]
+    user_message = _verdict_message(overall, primary, real_ordered, component, note,
+                                    exclusion_for_msg, mismatch, cap_hit if overall == "NOT_COVERED" else None,
+                                    info_only)
+    public = [_public_clause(c) for c in ordered]
 
     return {
         "responseType": "multi_decision",
         "request_id": _request_id(),
-        "primary_decision": overall_decision,
-        "overall_confidence_score": primary["context_confidence_score"],
+        "primary_decision": overall,
+        "overall_confidence_score": conf,
         "defect_interpretation": interp_public,
         "asset": {k: asset.get(k) for k in ("make", "model", "model_year", "vin", "purchase_date", "current_mileage")},
-        "exclusions_checked": excl.get("exclusions_checked", []),
-        "clause_results": clause_results,
+        "exclusions_checked": exclusions_checked,
+        "vehicle_mismatch": mismatch,
+        "document_mileage_cap": cap_hit,
+        "headline_note": note,
+        "clause_results": public,
         "user_message": user_message,
-        # back-compat fields so the old card still has something:
-        "coverageDecision": overall_decision,
+        "coverageDecision": overall,
         "answer": user_message,
-        "confidence": primary["context_confidence_score"],
+        "confidence": conf,
         "filters": {},
         "context": {
             **context,
@@ -762,19 +1035,13 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
             "activeDefect": reported_defect,
             "lastResult": {
                 "reported_defect": reported_defect,
-                "primary_decision": overall_decision,
+                "primary_decision": overall,
                 "clause_results": [
-                    {
-                        "warranty_heading": c.get("warranty_heading"),
-                        "coverage_id": c.get("coverage_id"),
-                        "decision": c.get("decision"),
-                        "why_matched": c.get("why_matched"),
-                        "explanation": c.get("explanation"),
-                        "asset_eligibility": c.get("asset_eligibility"),
-                    }
-                    for c in clause_results
+                    {k: c.get(k) for k in ("warranty_heading", "coverage_id", "decision", "why_matched",
+                                           "explanation", "asset_eligibility")}
+                    for c in public
                 ],
-                "exclusions_checked": excl.get("exclusions_checked", []),
+                "exclusions_checked": exclusions_checked,
             },
         },
     }

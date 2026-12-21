@@ -1,4 +1,5 @@
-import { IsDateString, IsInt, IsOptional, IsString, IsUUID, Min, MinLength, Max } from "class-validator";
+import { IsDateString, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min, MinLength } from "class-validator";
+import { IsNotFutureDate } from "../../../common/validators/not-future-date";
 
 export class CreateDefectDto {
   @IsUUID()
@@ -6,10 +7,12 @@ export class CreateDefectDto {
 
   @IsString()
   @MinLength(3)
+  @MaxLength(4000)
   reportedDefect!: string;
 
   @IsOptional()
   @IsDateString()
+  @IsNotFutureDate({ message: "The purchase date cannot be in the future." })
   purchaseDate?: string;
 
   @IsOptional()

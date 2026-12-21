@@ -29,8 +29,8 @@ export class DefectsController {
   // Must be registered before ":id" so "eligible-documents" isn't swallowed as an :id param.
   @Get("eligible-documents")
   @Roles(UserRole.ADMIN, UserRole.REVIEWER, UserRole.USER)
-  async listEligibleDocuments() {
-    return this.defectsService.listEligibleDocuments();
+  async listEligibleDocuments(@Req() req: Request & { user?: any }) {
+    return this.defectsService.listEligibleDocuments(req.user);
   }
 
   // Also before ":id". Tells a driver whether their vehicle's warranty is usable yet.
@@ -49,12 +49,13 @@ export class DefectsController {
         throw new BadRequestException("Year must be a 4-digit number.");
       }
     }
-    return this.defectsService.checkAvailability(make, model, parsedYear, req?.user?.userId);
+    return this.defectsService.checkAvailability(make, model, parsedYear, req?.user);
   }
 
   @Post("voice-translate")
   @Roles(UserRole.ADMIN, UserRole.REVIEWER, UserRole.USER)
-  @UseInterceptors(FileInterceptor("file"))
+  // 25 MB is the transcription provider's own limit; multer stops reading there (413).
+  @UseInterceptors(FileInterceptor("file", { limits: { fileSize: 25 * 1024 * 1024, files: 1, fields: 5 } }))
   async voiceTranslate(@UploadedFile() file: Express.Multer.File) {
     if (!file) {
       throw new BadRequestException("Missing audio file");

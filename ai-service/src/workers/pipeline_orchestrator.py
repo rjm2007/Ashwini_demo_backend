@@ -26,7 +26,8 @@ from ..services.section_classifier import classify_sections
 from ..services.s3_service import S3Service
 from ..services.strategic_chunker import parse_vin_chassis_from_text
 from ..services.vehicle_fallback_service import run_vehicle_fallback
-from ..services.vehicle_values import clean_vehicle_text, clean_vehicle_year
+from ..services.vehicle_values import clean_vehicle_text, clean_vehicle_year, year_has_vehicle_evidence
+from ..services.pdf_inspect import inspect_pdf_bytes
 from ..services.source_pages import correct_source_pages
 
 logger = logging.getLogger("pipeline")
@@ -48,33 +49,107 @@ async def _update_status(document_id: str, status: str, error: str | None = None
         session.commit()
 
 
-async def run_act1_parse(document_id: str, s3_path: str | None = None) -> None:
+# Act 1 / Act 2 statuses that mean "a job is working on this document right now".
+ACT1_RUNNING = ("parsing", "structuring", "classifying", "ocr_in_progress")
+ACT2_RUNNING = ("schema_extraction", "embedding")
+
+
+def _claim_act1(document_id: str, resume: bool) -> str | None:
+    """Compare-and-set start of Act 1. Returns the s3_path, or None when the document
+    is not a pending upload waiting for parsing (or another job already runs it)."""
+    allowed = ["uploaded", "failed"] + (list(ACT1_RUNNING) if resume else [])
+    with SessionLocal() as session:
+        row = session.execute(
+            text("""
+                UPDATE documents
+                SET processing_status = 'parsing', error_message = NULL, updated_at = NOW()
+                WHERE id = :id
+                  AND current_repository = 'pending_review'
+                  AND processing_status::text = ANY(:allowed)
+                RETURNING s3_path
+            """),
+            {"id": document_id, "allowed": allowed},
+        ).first()
+        session.commit()
+    return row[0] if row else None
+
+
+def _claim_act2(document_id: str, resume: bool) -> bool:
+    """Compare-and-set start of Act 2: only certified documents, never twice at once."""
+    blocked = [] if resume else list(ACT2_RUNNING)
+    with SessionLocal() as session:
+        row = session.execute(
+            text("""
+                UPDATE documents
+                SET processing_status = 'schema_extraction', error_message = NULL, updated_at = NOW()
+                WHERE id = :id
+                  AND current_repository = 'certified'
+                  AND NOT (processing_status::text = ANY(:blocked))
+                RETURNING id
+            """),
+            {"id": document_id, "blocked": blocked},
+        ).first()
+        session.commit()
+    return bool(row)
+
+
+def _is_shutdown_error(exc: BaseException | None) -> bool:
+    """The service is stopping (deploy/restart): leave the status as is, so the
+    startup sweeper re-queues the job, instead of marking the document failed."""
+    msg = str(exc or "").lower()
+    return "interpreter shutdown" in msg or "after shutdown" in msg
+
+
+def _indexed_points(document_id: str) -> int | None:
+    from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+    try:
+        return QdrantService().client.count(
+            collection_name=settings.qdrant_collection,
+            count_filter=Filter(must=[FieldCondition(key="documentId", match=MatchValue(value=document_id))]),
+            exact=True,
+        ).count
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def _current_repository(document_id: str) -> str | None:
+    with SessionLocal() as session:
+        row = session.execute(
+            text("SELECT current_repository::text FROM documents WHERE id = :id"),
+            {"id": document_id},
+        ).first()
+    return row[0] if row else None
+
+
+async def run_act1_parse(document_id: str, s3_path: str | None = None, resume: bool = False) -> None:
     """ACT 1: parse → tree → classify → awaiting_certification (no embeddings)."""
     from ..services.cost_tracker import start_request, request_cost_summary
     start_request()
+    claimed_path = _claim_act1(document_id, resume)
+    if not claimed_path:
+        logger.warning("[%s] ACT 1 SKIP: not a pending upload waiting for parsing, or already running", document_id)
+        return
+    s3_path = s3_path or claimed_path
     logger.info("[%s] ACT 1 START", document_id)
     s3 = S3Service()
 
-    if not s3_path:
-        with SessionLocal() as session:
-            row = session.execute(
-                text("SELECT s3_path FROM documents WHERE id = :id"),
-                {"id": document_id},
-            ).first()
-            s3_path = row[0] if row else None
-    if not s3_path:
-        logger.error("[%s] ACT 1 ABORT: no s3_path", document_id)
-        return
-
     try:
         step = start_step(document_id, 1, "parse", "pdf_received", "PDF received")
-        finish_step(step, {"s3_path": s3_path})
-        await _update_status(document_id, "parsing")
+        pdf_bytes = await s3.download_bytes(s3_path)
+        # Same checks as /internal/inspect-pdf: refuse unreadable, password-protected
+        # and over-long PDFs before Docling or OCR spend anything on them.
+        check = inspect_pdf_bytes(pdf_bytes)
+        if not check["ok"]:
+            finish_step(step, {"s3_path": s3_path, **check}, status="failed")
+            await _update_status(document_id, "failed", error=check["reason"])
+            logger.warning("[%s] ACT 1 REFUSED: %s", document_id, check["reason"])
+            return
+        finish_step(step, {"s3_path": s3_path, "pages": check["pages"], "encrypted": check["encrypted"]})
 
         step = start_step(document_id, 1, "parse", "docling_parse", "Parsing document (Docling)")
         structured: dict
         try:
-            pdf_bytes = await s3.download_bytes(s3_path)
             if settings.parser_primary in ("docling_structured", "auto") and check_health().get("ok"):
                 structured = parse_structured(pdf_bytes)
             else:
@@ -102,7 +177,7 @@ async def run_act1_parse(document_id: str, s3_path: str | None = None) -> None:
         except Exception as exc:
             logger.warning("[%s] Docling failed, OCR fallback: %s", document_id, exc)
             ocr = OcrService()
-            ocr_result = ocr.run_ocr(s3_path)
+            ocr_result = ocr.run_ocr(s3_path, document_id=document_id)
             pages = ocr_result.get("pages", [])
             plain = "\n".join(p.get("text", "") for p in pages)
             structured = {
@@ -117,8 +192,17 @@ async def run_act1_parse(document_id: str, s3_path: str | None = None) -> None:
                 "processing_time": 0,
             }
             await s3.upload_json(f"processing-artifacts/{document_id}/structure.json", structured)
-            finish_step(step, {"pages": len(pages), "fallback": "ocr", "error": str(exc)[:200]})
-            if pages:
+            tier = ocr_result.get("ocr_tier")
+            total_pages = check.get("pages") or 0
+            detail = {"pages": len(pages), "fallback": "ocr", "ocr_tier": tier, "error": str(exc)[:200]}
+            if total_pages and len(pages) < total_pages:
+                # e.g. OpenAI Vision is capped at OCR_VISION_MAX_PAGES: say so, the
+                # reviewer must know the rest of the PDF was not read.
+                detail["partial"] = f"only {len(pages)} of {total_pages} pages were read"
+                logger.warning("[%s] OCR fallback read only %d of %d pages", document_id, len(pages), total_pages)
+            finish_step(step, detail)
+            # Vision and Docling record their own cost; only Textract is billed per page here.
+            if pages and tier == "textract":
                 record_cost(
                     stage="ocr_fallback",
                     provider="textract",
@@ -213,16 +297,21 @@ async def run_act1_parse(document_id: str, s3_path: str | None = None) -> None:
         )
         logger.info("[%s] ACT 1 COMPLETE → awaiting_certification", document_id)
     except Exception as exc:
+        if _is_shutdown_error(exc):
+            logger.warning("[%s] ACT 1 interrupted by shutdown; the startup sweeper will resume it", document_id)
+            return
         logger.exception("[%s] ACT 1 FATAL: %s", document_id, exc)
         await _update_status(document_id, "failed", error=str(exc))
 
 
-async def run_act2_process(document_id: str) -> None:
+async def run_act2_process(document_id: str, resume: bool = False) -> None:
     """ACT 2: schema extraction followed by schema-aware embedding."""
     from ..services.cost_tracker import start_request, request_cost_summary
     start_request()
+    if not _claim_act2(document_id, resume):
+        logger.warning("[%s] ACT 2 SKIP: not certified, or Act 2 already running", document_id)
+        return
     logger.info("[%s] ACT 2 START", document_id)
-    await _update_status(document_id, "schema_extraction")
     s3 = S3Service()
 
     try:
@@ -271,8 +360,10 @@ async def run_act2_process(document_id: str) -> None:
     try:
         schema_err = None
         embed_err = None
+        schema_ok = False
+        upserted = 0
         try:
-            await _run_schema_pipeline(
+            schema_ok = await _run_schema_pipeline(
                 document_id,
                 document_type,
                 md_content,
@@ -291,10 +382,33 @@ async def run_act2_process(document_id: str) -> None:
             logger.error("[%s] Schema pipeline failed: %s", document_id, exc)
 
         try:
-            await _run_embedding_pipeline(document_id, s3_path, pages_text, plain_text)
+            await _update_status(document_id, "embedding")
+            upserted = await _run_embedding_pipeline(document_id, s3_path, pages_text, plain_text)
         except Exception as exc:
             embed_err = exc
             logger.error("[%s] Embedding pipeline failed: %s", document_id, exc)
+
+        if _is_shutdown_error(schema_err) or _is_shutdown_error(embed_err):
+            logger.warning("[%s] ACT 2 interrupted by shutdown; the startup sweeper will resume it", document_id)
+            return
+
+        if embed_err and not schema_err and not _indexed_points(document_id):
+            reason = f"Indexing failed and nothing searchable is stored for this PDF: {str(embed_err)[:200]}"
+            logger.error("[%s] ACT 2: %s", document_id, reason)
+            await _update_status(document_id, "failed", error=reason)
+            return
+
+        if not embed_err and upserted == 0:
+            # Nothing searchable was indexed: a driver must never be offered this
+            # warranty in the defect panel (certified + processing_complete).
+            reason = (
+                "No searchable content was indexed from this PDF"
+                + ("" if schema_ok else " and the coverage table could not be extracted")
+                + ". Check the file (scanned or empty pages) and re-upload it."
+            )
+            logger.error("[%s] ACT 2: %s", document_id, reason)
+            await _update_status(document_id, "failed", error=reason)
+            return
 
         if schema_err and embed_err:
             logger.error("[%s] BOTH pipelines failed: schema=%s embed=%s",
@@ -320,8 +434,34 @@ async def run_act2_process(document_id: str) -> None:
             await _update_status(document_id, "processing_complete")
         logger.info("[%s] ACT 2 COMPLETE", document_id)
     except Exception as exc:
+        if _is_shutdown_error(exc):
+            logger.warning("[%s] ACT 2 interrupted by shutdown; the startup sweeper will resume it", document_id)
+            return
         logger.exception("[%s] ACT 2 FATAL: %s", document_id, exc)
         await _update_status(document_id, "failed", error=str(exc))
+
+
+def _merge_exclusions(primary: list, extra: list) -> list[dict]:
+    """One shape for general_exclusions: {title, text, items[], page}."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in list(primary) + list(extra):
+        if isinstance(item, str):
+            item = {"title": "Exclusion", "text": item, "items": [], "page": None}
+        if not isinstance(item, dict):
+            continue
+        item = {
+            "title": item.get("title") or "Exclusion",
+            "text": item.get("text") or "",
+            "items": list(item.get("items") or []),
+            "page": item.get("page"),
+        }
+        key = (item["text"] or item["title"]).strip().lower()[:120]
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
 
 
 async def _run_schema_pipeline(
@@ -337,14 +477,17 @@ async def _run_schema_pipeline(
     existing_vehicle: dict | None = None,
     filename: str = "",
     pages_text: list[dict] | None = None,
-) -> None:
-    from ..services.warranty_schema_extractor import extract_profile, extract_coverage_components
+) -> bool:
+    import asyncio
+    from ..services.warranty_schema_extractor import (
+        attach_coverage_exclusions, extract_coverage_components, extract_exclusions_and_caps, extract_profile,
+    )
     from ..services.warranty_normalizer import normalize_warranty_schema, compute_completeness, compute_required_fields_missing
     from ..services.schema_validator import validate_warranty_schema
     from ..services.cost_tracker import sum_document_cost
 
     if not settings.enable_schema_pipeline:
-        return
+        return False
 
     step = start_step(document_id, 2, "schema", "schema_profile", "Extracting document profile")
     try:
@@ -365,8 +508,15 @@ async def _run_schema_pipeline(
 
     region_hint = profile.pop("coverage_region_hint", "") or ""
     step = start_step(document_id, 2, "schema", "schema_coverage", "Extracting coverage components")
+    # Exclusions / eligibility caps (TE-2, TE-7) run in parallel with the coverage pass.
+    exclusions_task = asyncio.create_task(asyncio.to_thread(
+        extract_exclusions_and_caps, document_id,
+        # tables_text too: exclusion lists ("NON-WARRANTABLE ...") are often tables
+        "\n\n".join(t for t in (plain_text or md_content, tables_text) if t), pages_text,
+    ))
     try:
-        coverage_payload = extract_coverage_components(
+        coverage_payload = await asyncio.to_thread(
+            extract_coverage_components,
             document_id,
             md_content=md_content,
             plain_text=plain_text,
@@ -377,22 +527,49 @@ async def _run_schema_pipeline(
         finish_step(step, {
             "coverage_count": len(coverage_payload.get("coverage_components") or []),
             "source": coverage_payload.get("source", "llm"),
+            "row_check": coverage_payload.get("row_check") or {},
             "stage_cost_usd": sum_document_cost(document_id),
         })
     except Exception as exc:
         finish_step(step, {"error": str(exc)[:300]}, status="failed")
+        exclusions_task.cancel()
         raise
 
+    step = start_step(document_id, 2, "schema", "schema_exclusions", "Extracting exclusions and eligibility caps")
+    try:
+        excl = await exclusions_task
+    except Exception as exc:  # pylint: disable=broad-except
+        excl = {"general_exclusions": [], "general_conditions": [], "coverage_exclusions": [], "eligibility_caps": []}
+        logger.warning("[%s] exclusions pass failed: %s", document_id, exc)
+    rows = coverage_payload.get("coverage_components") or []
+    unmatched = attach_coverage_exclusions(rows, excl.get("coverage_exclusions") or [])
+    finish_step(step, {
+        "general_exclusions": len(excl.get("general_exclusions") or []),
+        "coverage_exclusions": len(excl.get("coverage_exclusions") or []),
+        "rows_with_exclusions": sum(1 for r in rows if r.get("exclusions")),
+        "unmatched_coverage_exclusions": len(unmatched),
+        "eligibility_caps": excl.get("eligibility_caps") or [],
+    })
+
+    applicability = dict(profile.get("applicability") or {})
+    # TE-7: document-level caps (e.g. "warranty expires at 1,000,000 total miles").
+    applicability["eligibility_caps"] = excl.get("eligibility_caps") or []
     schema: dict = {
         "document": profile.get("document") or {},
         "warranty_program": profile.get("warranty_program") or {},
         "asset_context": profile.get("asset_context") or {},
-        "applicability": profile.get("applicability") or {},
-        "coverage_components": coverage_payload.get("coverage_components") or [],
-        "general_conditions": coverage_payload.get("general_conditions") or [],
-        "general_exclusions": coverage_payload.get("general_exclusions") or [],
+        "applicability": applicability,
+        "coverage_components": rows,
+        "general_conditions": (coverage_payload.get("general_conditions") or [])
+        + (excl.get("general_conditions") or []),
+        # TE-2: whole-document exclusions; per-coverage ones are on each row ("exclusions")
+        # and listed in coverage_exclusions (with the coverage_id they were matched to).
+        "general_exclusions": _merge_exclusions(
+            excl.get("general_exclusions") or [], coverage_payload.get("general_exclusions") or [],
+        ),
+        "coverage_exclusions": excl.get("coverage_exclusions") or [],
         "source_references": [],
-        "extraction_notes": [],
+        "extraction_notes": list(coverage_payload.get("extraction_notes") or []),
     }
     if coverage_payload.get("source") == "table_bridge":
         schema["extraction_notes"].append("Coverage rows extracted deterministically from Docling tables.")
@@ -443,6 +620,9 @@ async def _run_schema_pipeline(
     make_val, model_val, year_val = (
         clean_vehicle_text(make_val), clean_vehicle_text(model_val), clean_vehicle_year(year_val)
     )
+    if year_val and not year_has_vehicle_evidence(year_val, plain_text or md_content, make_val, model_val):
+        logger.info("[%s] schema year %s has no model-year evidence; not used", document_id, year_val)
+        year_val = None
 
     from sqlalchemy import text as sqla_text
     with SessionLocal() as session:
@@ -483,6 +663,7 @@ async def _run_schema_pipeline(
         "required_missing": required_missing,
         "valid": ok,
     })
+    return ok
 
 
 async def _run_embedding_pipeline(
@@ -490,7 +671,7 @@ async def _run_embedding_pipeline(
     s3_path: str,
     pages_text: list,
     plain_text: str,
-) -> None:
+) -> int:
     from ..services.cost_tracker import sum_document_cost
 
     with SessionLocal() as session:
@@ -592,7 +773,6 @@ async def _run_embedding_pipeline(
         item = dict(chunk)
         if not item.get("structuredMeta"):
             item["structuredMeta"] = parse_chunk_structured_meta(item)
-        item["repository"] = "certified"
         item["documentId"] = document_id
         item["filename"] = filename
         payload_extra = {
@@ -625,8 +805,25 @@ async def _run_embedding_pipeline(
 
     step = start_step(document_id, 2, "embedding", "qdrant_index", "Indexing (Qdrant)")
     try:
+        # Use the repository Postgres has NOW, not "certified": the document may have
+        # been archived or rejected while Act 2 ran.
+        repo_before = _current_repository(document_id) or "certified"
+        for item in enriched:
+            item["repository"] = repo_before
         qdrant.upsert_chunks(document_id, enriched)
-        finish_step(step, {"upserted": len(enriched), "collection": settings.qdrant_collection})
+        repo_after = _current_repository(document_id) or repo_before
+        flipped = None
+        if repo_after != repo_before:
+            flipped = qdrant.update_repository(document_id, repo_after)
+            logger.warning("[%s] repository changed during indexing %s -> %s; relabelled %s points",
+                           document_id, repo_before, repo_after, flipped)
+        finish_step(step, {
+            "upserted": len(enriched),
+            "repository": repo_after,
+            **({"relabelled": flipped} if flipped is not None else {}),
+            "collection": settings.qdrant_collection,
+        })
     except Exception as exc:
         finish_step(step, {"error": str(exc)[:300]}, status="failed")
         raise
+    return len(enriched)

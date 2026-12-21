@@ -76,8 +76,10 @@ def compute_clause_eligibility(row, asset):
 
 # How far past a limit still counts as "borderline, let a human decide" rather than a clean
 # denial. Tune these if your actual policy is stricter/looser than this default.
-MILEAGE_OVERAGE_GRACE_RATIO = 1.10   # up to 10% over the mileage limit = borderline
-TIME_OVERAGE_GRACE_DAYS = 60         # up to ~2 months past expiration = borderline
+import os as _os
+# Env overrides: DEFECT_MILEAGE_GRACE_RATIO=1.0 / DEFECT_TIME_GRACE_DAYS=0 make any overage a denial.
+MILEAGE_OVERAGE_GRACE_RATIO = float(_os.environ.get("DEFECT_MILEAGE_GRACE_RATIO", "1.10"))  # up to 10% over = borderline
+TIME_OVERAGE_GRACE_DAYS = int(_os.environ.get("DEFECT_TIME_GRACE_DAYS", "60"))  # up to ~2 months past = borderline
 
 
 def _mileage_overage_state(elig: dict) -> str | None:

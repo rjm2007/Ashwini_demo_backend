@@ -14,6 +14,6 @@ export class SupportController {
   @Post("tickets")
   @Roles(UserRole.ADMIN, UserRole.REVIEWER, UserRole.USER)
   async createTicket(@Body() dto: CreateTicketDto, @Req() req: Request & { user?: any }) {
-    return this.supportService.createTicket(dto, req.user?.userId);
+    return this.supportService.createTicket(dto, req.user);
   }
 }

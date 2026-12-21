@@ -9,6 +9,9 @@ Return this exact shape:
   "context_confidence_score": <0.0-1.0>
 }
 
+Use "coverage_area" (system > subsystem) as well as the heading: a short heading such as "Engine Plan 2"
+with coverage_area "Powertrain > Engine" is an engine coverage.
+
 CONFIDENCE RULES (be honest — do NOT inflate):
 - 0.85 to 0.97: the section DIRECTLY covers the failed part (e.g. an engine problem matched to an
   engine-component coverage).

@@ -33,6 +33,7 @@ class LlmService:
         session_id: str | None = None,
         json_mode: bool = False,
         reasoning_effort: str | None = None,
+        timeout: float | None = None,
     ) -> str:
         """Generic chat-completion wrapper that retries without temperature if the model rejects it.
 
@@ -50,7 +51,7 @@ class LlmService:
             kwargs["reasoning_effort"] = reasoning_effort
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
-        response = self._create_with_fallback(model, kwargs)
+        response = self._create_with_fallback(model, kwargs, timeout=timeout)
         content = response.choices[0].message.content or ""
         usage = getattr(response, "usage", None)
         if usage:
@@ -65,11 +66,15 @@ class LlmService:
             )
         return content
 
-    def _create_with_fallback(self, model: str, kwargs: dict):
-        """Call the API; if the model rejects an optional parameter, drop it and retry."""
+    def _create_with_fallback(self, model: str, kwargs: dict, timeout: float | None = None):
+        """Call the API; if the model rejects an optional parameter, drop it and retry.
+
+        timeout: per-request timeout for short calls, so one hung request is retried after
+        `timeout` seconds instead of the client's long default."""
+        client = self.client.with_options(timeout=timeout) if timeout else self.client
         while True:
             try:
-                return self.client.chat.completions.create(**kwargs)
+                return client.chat.completions.create(**kwargs)
             except Exception as error:
                 msg = str(error).lower()
                 rejected = next((k for k in _OPTIONAL_PARAMS if k in kwargs and k in msg), None)
@@ -86,6 +91,7 @@ class LlmService:
         stage: str = "llm_small",
         document_id: str | None = None,
         json_mode: bool = False,
+        timeout: float | None = None,
     ) -> str:
         """This function calls the configured low-cost model for extraction tasks."""
         logger.info("LLM small call model=%s prompt_chars=%d", settings.small_model, len(prompt))
@@ -98,6 +104,7 @@ class LlmService:
             document_id=document_id,
             json_mode=json_mode,
             reasoning_effort=settings.small_reasoning_effort or None,
+            timeout=timeout,
         )
         if not content:
             content = "{}"

@@ -9,7 +9,8 @@ export class DashboardService {
     // Counters are aggregated in SQL; no document rows (with their large JSON
     // columns) are loaded into memory. ownerId limits them to one driver's uploads.
     const own = ownerId !== undefined;
-    const where = own ? "WHERE uploaded_by::text = $1" : "";
+    // A driver's "deleted" (archived) uploads are hidden from their list, so they are not counted either.
+    const where = own ? "WHERE uploaded_by::text = $1 AND current_repository <> 'archived'" : "";
     const params = own ? [ownerId] : [];
     const [byRepository, byStatus, confidence] = await Promise.all([
       this.dataSource.query(

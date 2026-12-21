@@ -13,6 +13,13 @@ import { DocumentEntity } from "../documents/entities/document.entity";
 import { DocumentRepository, ProcessingStatus } from "../documents/entities/document-status.enum";
 import { CreateDefectDto } from "./dto/create-defect.dto";
 import { AI_TIMEOUT, AI_TIMEOUT_MESSAGE, aiFetch, isTimeoutError } from "../../common/ai/ai-service";
+import { normalizeMake, normalizeModel } from "../../common/vehicle-key";
+import { UserRole } from "../../common/enums/user-role.enum";
+import { v4 as uuidv4 } from "uuid";
+
+/** Who is asking. Drivers (role "user") get vehicle-level data only. */
+export type DefectViewer = { userId?: string; role?: string };
+const isStaff = (v?: DefectViewer) => v?.role === UserRole.ADMIN || v?.role === UserRole.REVIEWER;
 
 /** How many earlier messages are sent to the AI service as conversation history. */
 const HISTORY_LIMIT = 12;
@@ -42,11 +49,12 @@ export class DefectsService {
     private readonly documentsRepo: Repository<DocumentEntity>
   ) {}
 
+  /** Same normalizer as the duplicate rule (common/vehicle-key.ts). */
   private normalizeMakeForGrouping(make?: string | null): string {
-    return (make || "").trim().toLowerCase().replace(/\btruck\b/g, "").replace(/\s+/g, " ").trim();
+    return normalizeMake(make);
   }
   private normalizeModelForGrouping(model?: string | null): string {
-    return (model || "").trim().toLowerCase().replace(/\s+/g, "");
+    return normalizeModel(model);
   }
 
   /** One entry per UNIQUE Make+Model+Year, each carrying the list of specific
@@ -54,7 +62,8 @@ export class DefectsService {
    *  a second selector only appears client-side when vehicles.length > 1.
    *  Only certified AND fully processed warranties are listed, and only light
    *  columns are read (the VIN/chassis is pulled out of the JSON in SQL). */
-  async listEligibleDocuments() {
+  async listEligibleDocuments(viewer?: DefectViewer) {
+    const staff = isStaff(viewer);
     const rows: Array<Record<string, any>> = await this.documentsRepo.query(
       `SELECT id, original_filename, make, model, year, warranty_type,
               COALESCE(
@@ -80,9 +89,9 @@ export class DefectsService {
         year: number | null;
         vehicles: Array<{
           documentId: string;
-          originalFilename: string;
           warrantyType: string;
-          vinSuffix: string | null;
+          originalFilename?: string;
+          vinSuffix?: string | null;
         }>;
       }
     >();
@@ -95,12 +104,18 @@ export class DefectsService {
       if (!groups.has(key)) {
         groups.set(key, { make: d.make, model: d.model, year, vehicles: [] });
       }
-      groups.get(key)!.vehicles.push({
-        documentId: d.id,
-        originalFilename: d.original_filename,
-        warrantyType: d.warranty_type || "standard",
-        vinSuffix: d.identifier ? String(d.identifier).slice(-6) : null
-      });
+      // Drivers get the vehicle and the id needed to file a defect, never the
+      // uploader's file name or a VIN / chassis fragment.
+      groups.get(key)!.vehicles.push(
+        staff
+          ? {
+              documentId: d.id,
+              originalFilename: d.original_filename,
+              warrantyType: d.warranty_type || "standard",
+              vinSuffix: d.identifier ? String(d.identifier).slice(-6) : null
+            }
+          : { documentId: d.id, warrantyType: d.warranty_type || "standard" }
+      );
     }
 
     return Array.from(groups.values());
@@ -111,9 +126,13 @@ export class DefectsService {
    * Precedence: available (certified + processing_complete) > processing
    * (certified, not yet complete) > pending_review > not_found.
    */
-  async checkAvailability(make?: string, model?: string, year?: number, userId?: string) {
+  async checkAvailability(make?: string, model?: string, year?: number, viewer?: DefectViewer) {
+    const userId = viewer?.userId;
     if (/[\u0000-\u001f\u007f]/.test(`${make ?? ""}${model ?? ""}`)) {
       throw new BadRequestException("Make and model must be plain text.");
+    }
+    if ((make ?? "").length > 100 || (model ?? "").length > 100) {
+      throw new BadRequestException("Make and model must be at most 100 characters.");
     }
     const myMake = this.normalizeMakeForGrouping(make);
     const myModel = this.normalizeModelForGrouping(model);
@@ -121,13 +140,17 @@ export class DefectsService {
       throw new BadRequestException("Please provide the vehicle make.");
     }
 
+    // Narrow in SQL by the first word of the make (normalized text has no LIKE
+    // wildcards), then compare exactly with the shared normalizer.
+    const firstWord = myMake.split(" ")[0];
     const rows: Array<Record<string, any>> = await this.documentsRepo.query(
-      `SELECT id, original_filename, make, model, year, current_repository, processing_status
+      `SELECT id, original_filename, make, model, year, warranty_type, uploaded_by,
+              current_repository, processing_status
          FROM documents
         WHERE current_repository IN ($1, $2)
-          AND TRIM(regexp_replace(regexp_replace(LOWER(make), $3, '', 'g'), $4, ' ', 'g')) = $5
+          AND LOWER(make) LIKE $3
         ORDER BY uploaded_at DESC`,
-      [DocumentRepository.CERTIFIED, DocumentRepository.PENDING_REVIEW, "\\ytruck\\y", "\\s+", myMake]
+      [DocumentRepository.CERTIFIED, DocumentRepository.PENDING_REVIEW, `%${firstWord}%`]
     );
 
     const modelMatches = (docModel: string | null) => {
@@ -137,7 +160,18 @@ export class DefectsService {
     };
     const toYear = (v: unknown) => (v === null || v === undefined ? null : Number(v));
 
-    const matches = rows
+    type Match = {
+      documentId: string;
+      filename: string;
+      make: string | null;
+      model: string | null;
+      year: number | null;
+      warrantyType: string | null;
+      uploadedBy: string;
+      repository: string;
+      processingStatus: string;
+    };
+    const matches: Match[] = rows
       .filter((r) => this.normalizeMakeForGrouping(r.make) === myMake && modelMatches(r.model))
       .map((r) => ({
         documentId: r.id as string,
@@ -145,6 +179,8 @@ export class DefectsService {
         make: r.make as string | null,
         model: r.model as string | null,
         year: toYear(r.year),
+        warrantyType: (r.warranty_type as string | null) ?? null,
+        uploadedBy: r.uploaded_by as string,
         repository: r.current_repository as string,
         processingStatus: r.processing_status as string
       }));
@@ -163,7 +199,7 @@ export class DefectsService {
     );
 
     let status: AvailabilityStatus;
-    let docs: typeof matches;
+    let docs: Match[];
     let message: string | undefined;
     if (available.length > 0) {
       status = "available";
@@ -199,6 +235,7 @@ export class DefectsService {
             "Your recent upload is still being read or waiting for review, so we can't match it to a vehicle yet. You don't need to upload it again.";
           docs = unread.map((r) => ({
             documentId: r.id, filename: r.original_filename, make: null, model: null, year: null,
+            warrantyType: null, uploadedBy: userId,
             repository: DocumentRepository.PENDING_REVIEW, processingStatus: ""
           }));
         }
@@ -207,16 +244,25 @@ export class DefectsService {
 
     this.recordAvailabilityCheck(make, model, year, myMake, myModel, status, userId);
 
+    const staff = isStaff(viewer);
     return {
       status,
       message: message ?? AVAILABILITY_MESSAGES[status],
-      documents: docs.map(({ documentId, filename, make: mk, model: md, year: yr }) => ({
-        documentId,
-        filename,
-        make: mk,
-        model: md,
-        year: yr
-      }))
+      documents: docs.map((d) => {
+        if (staff) {
+          return { documentId: d.documentId, filename: d.filename, make: d.make, model: d.model, year: d.year };
+        }
+        const own = !!userId && d.uploadedBy === userId;
+        const vehicle = { make: d.make, model: d.model, year: d.year, warrantyType: d.warrantyType };
+        if (d.repository === DocumentRepository.CERTIFIED) {
+          // The id is what the defect form needs; nothing else about the upload.
+          return { documentId: d.documentId, ...vehicle, ...(own ? { filename: d.filename } : {}) };
+        }
+        // Pending: the driver's own upload keeps its id; someone else's is a status only.
+        return own
+          ? { documentId: d.documentId, filename: d.filename, ...vehicle, status: "waiting for review" }
+          : { ...vehicle, status: "waiting for review" };
+      })
     };
   }
 
@@ -245,7 +291,8 @@ export class DefectsService {
     question: string,
     documentId: string,
     context: Record<string, unknown>,
-    conversationHistory: Array<{ role: string; content: string }>
+    conversationHistory: Array<{ role: string; content: string }>,
+    ids: { defectId: string; userId?: string }
   ): Promise<any> {
     let httpResponse: Response;
     let text: string;
@@ -255,7 +302,15 @@ export class DefectsService {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ question, documentId, context, conversationHistory })
+          // defectId / userId let the ai-service tag cost_events (migration 013).
+          body: JSON.stringify({
+            question,
+            documentId,
+            context,
+            conversationHistory,
+            defectId: ids.defectId,
+            userId: ids.userId
+          })
         },
         AI_TIMEOUT.ANSWER
       );
@@ -307,9 +362,15 @@ export class DefectsService {
       }
     };
 
-    const aiResponse = await this.callAi(createDto.reportedDefect, createDto.documentId, context, []);
+    // The id is chosen before the AI call so its cost can be tagged with it.
+    const defectId = uuidv4();
+    const aiResponse = await this.callAi(createDto.reportedDefect, createDto.documentId, context, [], {
+      defectId,
+      userId
+    });
 
     const defect = this.defectsRepo.create({
+      id: defectId,
       documentId: createDto.documentId,
       reportedDefect: createDto.reportedDefect,
       purchaseDate: createDto.purchaseDate,
@@ -402,7 +463,10 @@ export class DefectsService {
       content: m.content
     }));
 
-    const aiResponse = await this.callAi(content, defect.documentId, defect.contextJson || {}, conversationHistory);
+    const aiResponse = await this.callAi(content, defect.documentId, defect.contextJson || {}, conversationHistory, {
+      defectId: defect.id,
+      userId
+    });
 
     const assistantMessage = await this.messagesRepo.save(
       this.messagesRepo.create({

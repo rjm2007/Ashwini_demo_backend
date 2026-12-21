@@ -43,6 +43,32 @@ class Settings(BaseSettings):
     ocr_method: str = "auto"
     textract_poll_interval: int = 3
     textract_timeout: int = 600
+    # OpenAI Vision OCR is the last OCR tier: cap pages per document (cost/time) and
+    # run a few pages at a time.
+    ocr_vision_max_pages: int = 15
+    ocr_vision_workers: int = 4
+    # Vehicle fallback: only OCR again when Docling text is this sparse (avg chars/page).
+    ocr_supplement_min_chars_per_page: int = 200
+    # Upload limits, checked by /internal/inspect-pdf (backend, before storing) and at Act 1 start.
+    max_pdf_pages: int = 100
+    # Long PDFs go to Docling in page batches so its memory stays flat whatever the
+    # page count (a 4 GB host). PDFs up to docling_single_call_max_pages keep the
+    # original single full-OCR call. In longer PDFs, pages whose text layer has at
+    # least docling_text_layer_min_chars are read from that layer (no OCR); the rest
+    # are OCR'd. Batch sizes are in pages.
+    docling_single_call_max_pages: int = 20
+    docling_batch_pages_text: int = 20
+    docling_batch_pages_ocr: int = 10
+    docling_text_layer_min_chars: int = 200
+    # Contextual retrieval: above this many chunks, write the context blurbs for
+    # contextual_batch_size chunks per LLM call (one call per chunk below it).
+    contextual_batch_threshold: int = 60
+    contextual_batch_size: int = 10
+    # Re-queue documents left in a running status by a restart (once per doc per restart).
+    enable_startup_sweeper: bool = True
+    startup_sweep_delay_s: int = 30
+    startup_sweep_min_age_s: int = 120
+    startup_sweep_max_attempts: int = 3
 
     # Phase upgrades (safe defaults: new behavior on, can disable per flag)
     enable_parent_child: bool = True

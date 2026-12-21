@@ -7,6 +7,7 @@ import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
 import { QuerySessionEntity } from "./entities/query-session.entity";
 import { QueryMessageEntity, QueryMessageRole } from "./entities/query-message.entity";
+import { sanitizeChatContext } from "./chat-context";
 
 @Injectable()
 export class QueryService {
@@ -81,6 +82,7 @@ export class QueryService {
     if (!userId) {
       throw new UnauthorizedException("Missing authenticated user context — cannot send a message.");
     }
+    context = sanitizeChatContext(context);
     const session = await this.sessionRepository.findOne({ where: { id: sessionId, userId } });
     if (!session) {
       throw new NotFoundException("Session not found");
@@ -141,7 +143,9 @@ export class QueryService {
           question: content,
           conversationHistory: history.map((item) => ({ role: item.role, content: item.content })),
           documentId: documentId || undefined,
+          // sessionId lets the ai-service tag this turn's cost_events rows.
           sessionId,
+          userId,
           context: context || undefined
         })
       });

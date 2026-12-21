@@ -1,9 +1,11 @@
 import asyncio
 import logging
+import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import text
 
@@ -32,6 +34,9 @@ class DefectAnswerRequest(BaseModel):
     documentId: str
     context: dict[str, Any] | None = None
     conversationHistory: list[dict[str, Any]] = []
+    # Cost attribution: the backend sends the defect and the driver it belongs to.
+    defectId: str | None = None
+    userId: str | None = None
 
 
 class SetRepositoryRequest(BaseModel):
@@ -51,27 +56,98 @@ async def health() -> dict[str, str]:
 # the API loop, and cap concurrency so a burst of uploads cannot exhaust memory.
 _INGEST_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ingest")
 
+# (act, document_id) pairs queued or running in this process. A second trigger for the
+# same document and act is ignored instead of queueing a duplicate job. The pipeline
+# also refuses a second start in Postgres (compare-and-set), across processes.
+_ACTIVE: set[tuple[int, str]] = set()
+_ACTIVE_LOCK = threading.Lock()
 
-def _run_in_pool(coro_fn, document_id: str) -> None:
+
+def is_active(act: int, document_id: str) -> bool:
+    with _ACTIVE_LOCK:
+        return (act, document_id) in _ACTIVE
+
+
+def run_in_pool(act: int, coro_fn, document_id: str, **kwargs) -> bool:
+    """Queue an ingestion job. Returns False when the same job is already queued/running."""
+    key = (act, document_id)
+    with _ACTIVE_LOCK:
+        if key in _ACTIVE:
+            return False
+        _ACTIVE.add(key)
+
     def job() -> None:
         try:
-            asyncio.run(coro_fn(document_id))
+            asyncio.run(coro_fn(document_id, **kwargs))
         except Exception:  # pylint: disable=broad-except
             logger.exception("ingestion job failed for %s", document_id)
+        finally:
+            with _ACTIVE_LOCK:
+                _ACTIVE.discard(key)
 
     _INGEST_POOL.submit(job)
+    return True
+
+
+def _require_uuid(document_id: str) -> str:
+    try:
+        return str(uuid.UUID(document_id))
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=422, detail="document_id must be a UUID") from None
 
 
 @router.post("/internal/parse/{document_id}")
 async def trigger_parse(document_id: str) -> dict:
-    _run_in_pool(run_act1_parse, document_id)
-    return {"status": "started", "act": 1, "documentId": document_id}
+    document_id = _require_uuid(document_id)
+    queued = run_in_pool(1, run_act1_parse, document_id)
+    return {"status": "started" if queued else "already_running", "act": 1, "documentId": document_id}
 
 
 @router.post("/internal/process/{document_id}")
 async def trigger_process(document_id: str) -> dict:
-    _run_in_pool(run_act2_process, document_id)
-    return {"status": "started", "act": 2, "documentId": document_id}
+    document_id = _require_uuid(document_id)
+    queued = run_in_pool(2, run_act2_process, document_id)
+    return {"status": "started" if queued else "already_running", "act": 2, "documentId": document_id}
+
+
+@router.post("/internal/inspect-pdf")
+def inspect_pdf(file: UploadFile = File(...)) -> dict:
+    """Cheap pre-upload check (no rendering): {ok, pages, encrypted, reason}."""
+    from ..services.pdf_inspect import inspect_pdf_bytes
+
+    data = file.file.read()
+    return inspect_pdf_bytes(data)
+
+
+@router.post("/internal/sync-vehicle-payload/{document_id}")
+def sync_vehicle_payload(document_id: str) -> dict:
+    """Copy make/model/year/VIN/warranty type from Postgres onto the document's Qdrant points."""
+    document_id = _require_uuid(document_id)
+    with SessionLocal() as session:
+        row = session.execute(
+            text(
+                "SELECT make, model, year, warranty_type, country, metadata_json "
+                "FROM documents WHERE id = :id"
+            ),
+            {"id": document_id},
+        ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found")
+    meta = row[5] if isinstance(row[5], dict) else {}
+    payload = {
+        "make": row[0],
+        "model": row[1],
+        "year": row[2],
+        "warrantyType": row[3],
+        "country": row[4],
+        "vin": meta.get("vin"),
+        "chassisId": meta.get("chassis_id"),
+    }
+    try:
+        updated = QdrantService().update_vehicle_payload(document_id, payload)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"updated": updated, "documentId": document_id, "payload": payload}
 
 
 @router.get("/internal/summary/{document_id}")
@@ -200,6 +276,8 @@ def defect_answer(payload: DefectAnswerRequest) -> dict[str, Any]:
         document_id=payload.documentId,
         context=payload.context,
         conversation_history=payload.conversationHistory,
+        defect_id=payload.defectId,
+        user_id=payload.userId,
     )
     ans["cost"] = request_cost_summary()
     return ans
@@ -207,6 +285,7 @@ def defect_answer(payload: DefectAnswerRequest) -> dict[str, Any]:
 
 @router.post("/internal/set-repository/{document_id}")
 def set_repository(document_id: str, payload: SetRepositoryRequest) -> dict[str, Any]:
+    document_id = _require_uuid(document_id)
     if payload.repository not in ALLOWED_REPOSITORIES:
         raise HTTPException(
             status_code=400,

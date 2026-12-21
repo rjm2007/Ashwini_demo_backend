@@ -18,15 +18,17 @@ import os
 import tempfile
 
 from fastapi import APIRouter, HTTPException
-from openai import OpenAI
 from pydantic import BaseModel
+
+from ..services.openai_client import get_openai_client
 
 logger = logging.getLogger("voice_routes")
 router = APIRouter()
 
-_client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
-
-MAX_AUDIO_BYTES = 15 * 1024 * 1024  # 15MB — generous for a short defect description
+# OpenAI's audio endpoint accepts at most 25 MB per file.
+MAX_AUDIO_BYTES = 25 * 1024 * 1024
+# base64 is ~4/3 of the bytes; refuse oversized bodies before decoding them.
+MAX_AUDIO_BASE64_CHARS = (MAX_AUDIO_BYTES * 4) // 3 + 8
 
 
 class VoiceTranslateRequest(BaseModel):
@@ -36,8 +38,13 @@ class VoiceTranslateRequest(BaseModel):
 
 
 @router.post("/voice/translate")
-async def translate_voice_to_english(payload: VoiceTranslateRequest):
-    """Translate a spoken defect description (any language) into English text."""
+def translate_voice_to_english(payload: VoiceTranslateRequest):
+    """Translate a spoken defect description (any language) into English text.
+
+    Plain def: FastAPI runs it in the threadpool, so the blocking OpenAI call no longer
+    freezes the event loop (BE-8). Uses the shared client (project timeout and retries)."""
+    if len(payload.audioBase64 or "") > MAX_AUDIO_BASE64_CHARS:
+        raise HTTPException(status_code=413, detail="Audio file too large (max 25MB)")
     try:
         audio_bytes = base64.b64decode(payload.audioBase64)
     except Exception:
@@ -46,9 +53,11 @@ async def translate_voice_to_english(payload: VoiceTranslateRequest):
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Empty audio file")
     if len(audio_bytes) > MAX_AUDIO_BYTES:
-        raise HTTPException(status_code=400, detail="Audio file too large (max 15MB)")
+        raise HTTPException(status_code=413, detail="Audio file too large (max 25MB)")
 
-    suffix = os.path.splitext(payload.filename or "")[1] or ".webm"
+    suffix = os.path.splitext(os.path.basename(payload.filename or ""))[1][:10] or ".webm"
+    if not suffix.replace(".", "").isalnum():
+        suffix = ".webm"
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
@@ -56,7 +65,7 @@ async def translate_voice_to_english(payload: VoiceTranslateRequest):
             tmp_path = tmp.name
 
         with open(tmp_path, "rb") as audio_file:
-            result = _client.audio.translations.create(
+            result = get_openai_client().audio.translations.create(
                 model="whisper-1",
                 file=audio_file,
             )

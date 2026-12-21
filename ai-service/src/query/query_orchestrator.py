@@ -2,6 +2,8 @@ import re
 import json
 import logging
 import re as _re
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
 
 from sqlalchemy import text
 
@@ -17,8 +19,42 @@ from .retriever import retrieve_chunks
 from .reasoner import reason_over_evidence
 from ..services.warranty_chunk_builder import extract_coverage_facts
 from .defect_workflow import route_specialized_query
-from .session_state import merge_eligibility
+from .session_state import merge_eligibility, sanitize_eligibility
+from ..services.cost_tracker import set_cost_tags
 logger = logging.getLogger(__name__)
+
+# Retrieval for a pinned document does not depend on the intent result, so it starts while the
+# intent classifier runs. Small pool: one task per in-flight chat message.
+_RETRIEVAL_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="chat-retrieval")
+
+
+def _submit_with_context(fn, *args, **kwargs):
+    """Run fn in the pool with this request's contextvars (cost totals and cost tags)."""
+    ctx = contextvars.copy_context()
+    return _RETRIEVAL_POOL.submit(ctx.run, fn, *args, **kwargs)
+
+
+_CTX_STR_MAX = 100
+
+
+def _sanitize_chat_context(context) -> dict:
+    """Only the keys the chat path uses, with size caps (BRK-7: arbitrary context was echoed
+    into the session store and the DB). Unknown keys are dropped."""
+    out: dict = {}
+    if not isinstance(context, dict):
+        return out
+    out["eligibility"] = sanitize_eligibility(context.get("eligibility"))
+    for key in ("make", "model"):
+        val = context.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = val.strip()[:_CTX_STR_MAX]
+    year = context.get("year")
+    try:
+        if year is not None and 1950 <= int(year) <= 2100:
+            out["year"] = int(year)
+    except (TypeError, ValueError):
+        pass
+    return out
 
 _VIN_RE = _re.compile(r"\b([A-HJ-NPR-Z0-9]{17})\b")
 _CHASSIS_RE = _re.compile(r"\bchassis\s*(?:id\s*)?(\d{5,6})\b", _re.IGNORECASE)
@@ -248,9 +284,10 @@ def answer_question(
     session_id: str | None = None,
 ) -> dict:
     """Intent routing → metadata extraction → hybrid retrieval → large-model reasoning."""
+    set_cost_tags(session_id=session_id)
     pinned = _load_pinned_document(document_id)
     scoped_doc_type = pinned.get("document_type")
-    ctx = dict(context or {})
+    ctx = _sanitize_chat_context(context)
     ctx["eligibility"] = merge_eligibility(session_id, ctx.get("eligibility") or {})
     # Backfill eligibility from the certified document (captured at certification) when the chat
     # did not already provide it. This stops the chat from re-asking for date/mileage.
@@ -305,12 +342,28 @@ def answer_question(
             for key in ("make", "model", "year"):
                 ctx.setdefault(key, doc_context.get(key))
 
-    classification = classify_intent(
-        question,
-        conversation_history,
-        document_id=document_id,
-        doc_context=doc_context,
-    )
+    list_mode = is_list_or_filter_question(question)
+    # BRK-1: a chat pinned to a document answers from THAT document only. No metadata filters
+    # and no documents resolved from unit/chassis/VIN numbers in the question text.
+    # TE-9: those filters were thrown away anyway, so the metadata LLM call is skipped, and the
+    # retrieval for the pinned document starts in parallel with intent classification.
+    pinned_retrieval = None
+    if document_id:
+        pinned_retrieval = _submit_with_context(
+            retrieve_chunks, question, {"_document_id": document_id}, list_mode=list_mode
+        )
+
+    try:
+        classification = classify_intent(
+            question,
+            conversation_history,
+            document_id=document_id,
+            doc_context=doc_context,
+        )
+    except Exception:
+        if pinned_retrieval:
+            pinned_retrieval.cancel()
+        raise
     classification_intent = classification.get("intent", "warranty_coverage")
     intent = classification_intent
 
@@ -378,14 +431,13 @@ def answer_question(
                 "intent": intent,
             }
 
-    metadata = extract_metadata_filters(question, conversation_history)
-    filters = qdrant_filters_from_metadata(metadata)
-
-    # When scoped to a specific document, override filters with documentId
     if document_id:
-        metadata["_document_id"] = document_id
+        metadata = {"_document_id": document_id}
         filters = {"documentId": document_id}
         logger.info("Document-scoped query: documentId=%s", document_id)
+    else:
+        metadata = extract_metadata_filters(question, conversation_history)
+        filters = qdrant_filters_from_metadata(metadata)
 
     logger.info(
         "Query filters applied: %s | Query: %.80s | "
@@ -402,14 +454,14 @@ def answer_question(
         metadata.get("chassis_id") or metadata.get("chassisId"),
     )
 
-    list_mode = is_list_or_filter_question(question)
     table_mode = (
         list_mode
         or is_hallucination_probe(question)
         or (settings.enable_structured_reasoning and is_structured_query(question))
     )
     # --- Resolve documents named in the question (VIN / chassis / unit) ---
-    explicit_docs = _resolve_documents_from_question(question)
+    # Global (unpinned) chat only; a pinned chat never leaves its document.
+    explicit_docs = [] if document_id else _resolve_documents_from_question(question)
 
     # --- Retrieval: pin to resolved docs when intent needs evidence ---
     retrieval_intents = {
@@ -425,8 +477,13 @@ def answer_question(
             )
         chunks = _dedupe_chunks_by_id(chunks)
         logger.info("Retrieval pinned to resolved docs: %s (question-resolved)", explicit_docs)
+    elif pinned_retrieval is not None:
+        chunks = pinned_retrieval.result()
     else:
         chunks = retrieve_chunks(question, metadata, list_mode=list_mode)
+    if document_id:
+        # Defence in depth: nothing from another document may reach the reasoner.
+        chunks = [c for c in chunks if (c.get("payload") or {}).get("documentId") == document_id]
 
     # --- Schema-facts grounding ---
     target_docs = explicit_docs or _target_document_ids(chunks, document_id)

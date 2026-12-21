@@ -57,6 +57,7 @@ def interpret_defect(reported_defect, asset, llm):
         _load_prompt("defect_interpretation.txt"),
         stage="defect_interpret",
         json_mode=True,
+        timeout=30,  # a hung request is retried instead of waiting the client's 90 s
     )
     j = _parse_json(out)
     j.setdefault("interpreted_component", reported_defect)

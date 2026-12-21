@@ -21,6 +21,8 @@ import { UserRole } from "../../common/enums/user-role.enum";
 import { DocumentsService } from "./documents.service";
 import { ListDocumentsDto } from "./dto/list-documents.dto";
 
+const MAX_PDF_BYTES = 50 * 1024 * 1024;
+
 @Controller("documents")
 @UseGuards(RolesGuard)
 export class DocumentsController {
@@ -29,7 +31,8 @@ export class DocumentsController {
   @Post("upload")
   // Every role may upload; uploads always land as pending_review and need human review.
   @Roles(UserRole.ADMIN, UserRole.REVIEWER, UserRole.USER)
-  @UseInterceptors(FileInterceptor("file"))
+  // Multer stops reading at the limit (413) instead of buffering any size in memory.
+  @UseInterceptors(FileInterceptor("file", { limits: { fileSize: MAX_PDF_BYTES, files: 1, fields: 5 } }))
   async upload(@UploadedFile() file: Express.Multer.File, @Req() req: Request & { user?: any }) {
     // This function validates a PDF file and delegates upload flow.
     if (!file) {
@@ -38,7 +41,7 @@ export class DocumentsController {
     if (file.mimetype !== "application/pdf") {
       throw new BadRequestException("Only PDF files are allowed");
     }
-    if (file.size > 50 * 1024 * 1024) {
+    if (file.size > MAX_PDF_BYTES) {
       throw new BadRequestException("File exceeds 50MB limit");
     }
     // The mime type comes from the browser; check the bytes really are a PDF.

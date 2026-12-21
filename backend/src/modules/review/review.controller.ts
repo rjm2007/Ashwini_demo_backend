@@ -31,9 +31,13 @@ export class ReviewController {
 
   @Patch(":documentId/metadata")
   @Roles(UserRole.REVIEWER, UserRole.ADMIN)
-  async updateMetadata(@Param("documentId", ParseUUIDPipe) documentId: string, @Body() dto: UpdateMetadataDto) {
-    // This function updates extracted metadata before approval.
-    return this.reviewService.updateMetadata(documentId, dto);
+  async updateMetadata(
+    @Param("documentId", ParseUUIDPipe) documentId: string,
+    @Body() dto: UpdateMetadataDto,
+    @Req() req: Request & { user?: any }
+  ) {
+    // Pending documents: reviewers and admins. Certified documents: admins only.
+    return this.reviewService.updateMetadata(documentId, dto, req.user);
   }
 
   @Post(":documentId/reviewer-approve")
@@ -43,7 +47,7 @@ export class ReviewController {
     @Body() dto: ReviewerApproveDto,
     @Req() req: Request & { user?: any }
   ) {
-    // This function stores reviewer approval details.
+    // Step 1 of 2. Admins may do it too; the review row records who did.
     return this.reviewService.reviewerApprove(documentId, req.user?.userId, dto.comment);
   }
 
@@ -54,7 +58,7 @@ export class ReviewController {
     @Body() dto: AdminApproveDto,
     @Req() req: Request & { user?: any }
   ) {
-    // This function finalizes certification after reviewer approval.
+    // Step 2 of 2 (certify). Admin only, and only after step 1.
     return this.reviewService.adminApprove(documentId, req.user?.userId, dto.comment);
   }
 

@@ -8,6 +8,8 @@ export const AI_TIMEOUT = {
   SET_REPOSITORY: 30_000,
   /** Everything else (voice translate, call summaries). */
   DEFAULT: 60_000,
+  /** Upload-time PDF check (/internal/inspect-pdf). */
+  INSPECT: 30_000,
   /** Fire-and-forget triggers (/internal/parse, /internal/process). */
   TRIGGER: 15_000
 } as const;

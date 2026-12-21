@@ -62,6 +62,8 @@ def classify_sections(
     raw = llm.small_model_call(
         prompt=f"{prompt}\n\n<DOCUMENT_CONTEXT>\n{context}\n</DOCUMENT_CONTEXT>",
         system_message="Classify document sections. Return JSON only.",
+        stage="section_classify",
+        document_id=document_id,
     )
 
     try:

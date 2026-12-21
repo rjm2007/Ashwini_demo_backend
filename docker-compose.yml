@@ -3,6 +3,11 @@ services:
     image: postgres:15
     container_name: warranty-postgres
     restart: unless-stopped
+    # Memory caps are sized for a 4 GB host (t3.medium). Observed on the local demo
+    # 2026-12-21: docling 2.4-2.9 GiB after a parse, ai-service 0.45-0.6 GiB,
+    # postgres 0.18 GiB, qdrant 0.06 GiB, backend 0.06 GiB. A cap makes the one
+    # runaway container restart instead of the kernel killing a random one.
+    mem_limit: 512m
     environment:
       POSTGRES_DB: warranty
       POSTGRES_USER: warranty_user
@@ -45,9 +50,11 @@ services:
       - warranty-net
 
   qdrant:
-    image: qdrant/qdrant:latest
+    # Pinned to the version running on the local demo (2026-12-21); upgrade deliberately.
+    image: qdrant/qdrant:v1.20.4@sha256:82ffd84c4e2fff9634e7d2ef1e48c17f397585e0f96e6d90362b95c89d8e6439
     container_name: warranty-qdrant
     restart: unless-stopped
+    mem_limit: 512m
     ports:
       - "127.0.0.1:6333:6333"
       - "127.0.0.1:6334:6334"
@@ -62,6 +69,7 @@ services:
       dockerfile: Dockerfile
     container_name: warranty-backend
     restart: unless-stopped
+    mem_limit: 384m
     env_file:
       - .env
     depends_on:
@@ -75,11 +83,36 @@ services:
       - warranty-net
 
   docling:
-    image: quay.io/docling-project/docling-serve
+    # Pinned to the build running on the local demo (2026-12-21): docling-serve 1.43.0,
+    # docling 2.159.0 (multi-arch index digest; the tag on this build was "latest/main").
+    image: quay.io/docling-project/docling-serve@sha256:cbfd7322d71e73d3e06aafdd6dee8716d83479741d0681550e2bf10ac0d62c35
     container_name: warranty-docling
     ports:
       - "127.0.0.1:5001:5001"
     restart: unless-stopped
+    # Docling is the memory-heavy container. Measured 2026-12-22 on the local demo with
+    # the settings below (model batch sizes 1, page batches from the ai-service, converters
+    # cleared after each document): ~1.0 GiB idle, peak 2.25 GiB on a 100-page scan and
+    # 2.52 GiB on the 11-page HeavyDuty scan (was 2.9-3.3 GiB). All containers together
+    # stayed under ~3.0 GiB, which fits a 4 GB host. The 3g cap means a runaway parse
+    # restarts Docling (the ai-service waits and retries that batch) instead of the
+    # kernel killing another container.
+    # One conversion at a time (the ai-service also serializes its calls), page cap
+    # matching MAX_PDF_PAGES, and a sync wait long enough for a 100-page scan.
+    mem_limit: 3g
+    environment:
+      DOCLING_SERVE_ENG_LOC_NUM_WORKERS: "1"
+      DOCLING_SERVE_MAX_NUM_PAGES: "100"
+      DOCLING_SERVE_MAX_SYNC_WAIT: "600"
+      DOCLING_PERF_PAGE_BATCH_SIZE: "1"
+      OMP_NUM_THREADS: "2"
+      MALLOC_ARENA_MAX: "2"
+      DOCLING_SERVE_OPTIONS_CACHE_SIZE: "1"
+      DOCLING_SERVE_OCR_BATCH_SIZE: "1"
+      DOCLING_SERVE_LAYOUT_BATCH_SIZE: "1"
+      DOCLING_SERVE_TABLE_BATCH_SIZE: "1"
+      # Unload models after 10 idle minutes so an idle server keeps its memory free.
+      DOCLING_SERVE_IDLE_UNLOAD_SECONDS: "600"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:5001/health"]
       interval: 30s
@@ -95,6 +128,7 @@ services:
       dockerfile: Dockerfile
     container_name: warranty-ai-service
     restart: unless-stopped
+    mem_limit: 1g
     env_file:
       - .env
     environment:

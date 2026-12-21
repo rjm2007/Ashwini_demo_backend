@@ -3,6 +3,7 @@ from fastapi import FastAPI
 from .api.routes import router
 from .api.voice_routes import router as voice_router
 from .workers.sqs_consumer import start_sqs_consumer_loop
+from .workers.startup_sweeper import run_startup_sweeper
 from .logging_config import setup_logging
 from .config import settings
 
@@ -22,3 +23,5 @@ async def on_startup() -> None:
     """
     if settings.sqs_queue_url:
         asyncio.create_task(start_sqs_consumer_loop())
+    # Re-queue documents a previous process left half-processed (in-memory queue).
+    app.state.startup_sweeper = asyncio.create_task(run_startup_sweeper())

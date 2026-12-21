@@ -1,4 +1,4 @@
-import { ConflictException, Injectable, Logger, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { createHash } from "crypto";
 import { DataSource, Repository } from "typeorm";
@@ -11,6 +11,14 @@ import { UserRole } from "../../common/enums/user-role.enum";
 /** Who is asking. Drivers (role "user") only ever see documents they uploaded themselves. */
 export type Viewer = { userId?: string; role?: string };
 const isStaff = (v?: Viewer) => v?.role === UserRole.ADMIN || v?.role === UserRole.REVIEWER;
+
+/** What a driver sees when processing failed; staff keep the raw text for diagnosis. */
+export const FRIENDLY_PROCESSING_ERROR = "We could not read this file. Please upload a clear PDF.";
+
+function forViewer<T extends { errorMessage?: string | null }>(doc: T, viewer?: Viewer): T {
+  if (isStaff(viewer) || !doc.errorMessage) return doc;
+  return { ...doc, errorMessage: FRIENDLY_PROCESSING_ERROR };
+}
 import { S3Service } from "./s3.service";
 import { ListDocumentsDto } from "./dto/list-documents.dto";
 
@@ -55,19 +63,93 @@ export class DocumentsService {
     }
   }
 
+  /**
+   * Ask the ai-service to open the PDF (POST /internal/inspect-pdf, multipart
+   * field "file"; returns {ok, pages, encrypted, reason}). A refusal becomes a
+   * 400 with the service's reason. If the endpoint is missing or unreachable the
+   * upload carries on as before (only the %PDF- header check), and that is logged.
+   */
+  private async inspectPdf(file: Express.Multer.File): Promise<void> {
+    const boundary = `----fixyee${uuidv4().replace(/-/g, "")}`;
+    const safeName = (file.originalname || "upload.pdf").replace(/["\r\n]/g, "_");
+    const head = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${safeName}"\r\n` +
+        `Content-Type: application/pdf\r\n\r\n`,
+      "utf8"
+    );
+    const tail = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
+    let res: Response;
+    try {
+      res = await aiFetch(
+        "/internal/inspect-pdf",
+        {
+          method: "POST",
+          headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+          body: Buffer.concat([head, file.buffer, tail])
+        },
+        AI_TIMEOUT.INSPECT
+      );
+    } catch (err: any) {
+      this.logger.warn(`inspect-pdf unreachable, accepting upload unchecked: ${err?.message ?? err}`);
+      return;
+    }
+    const text = await res.text().catch(() => "");
+    if (!res.ok) {
+      this.logger.warn(`inspect-pdf returned ${res.status}, accepting upload unchecked: ${text.slice(0, 200)}`);
+      return;
+    }
+    let verdict: { ok?: boolean; pages?: number; encrypted?: boolean; reason?: string } = {};
+    try {
+      verdict = JSON.parse(text);
+    } catch {
+      this.logger.warn(`inspect-pdf returned non-JSON, accepting upload unchecked`);
+      return;
+    }
+    if (verdict.ok === false) {
+      const reason =
+        (typeof verdict.reason === "string" && verdict.reason.trim().slice(0, 300)) ||
+        (verdict.encrypted ? "This PDF is password-protected." : "This file is not a readable PDF.");
+      this.logger.warn(`inspect-pdf refused upload filename="${file.originalname}" reason="${reason}"`);
+      throw new BadRequestException(reason);
+    }
+  }
+
   async uploadDocument(file: Express.Multer.File, userId: string, documentType?: string, role?: string) {
+    await this.inspectPdf(file);
+
     // Exact re-upload check by file content. Filenames are NOT compared:
-    // different warranties are often named alike ("warranty.pdf").
+    // different warranties are often named alike ("warranty.pdf"). The check and
+    // the insert run under an advisory lock on the hash, so two simultaneous
+    // uploads of the same bytes cannot both get through.
     const fileSha256 = createHash("sha256").update(file.buffer).digest("hex");
-    const existing = await this.documentsRepository
-      .createQueryBuilder("d")
-      .select(["d.id", "d.originalFilename", "d.make", "d.model", "d.year", "d.currentRepository", "d.uploadedBy"])
-      .where("d.file_sha256 = :sha", { sha: fileSha256 })
-      .andWhere("d.current_repository NOT IN (:...gone)", {
-        gone: [DocumentRepository.REJECTED, DocumentRepository.ARCHIVED]
-      })
-      .orderBy("d.uploaded_at", "DESC")
-      .getOne();
+    const documentId = uuidv4();
+    const s3Key = `private-session/${documentId}/original.pdf`;
+
+    const existing = await this.dataSource.transaction(async (manager) => {
+      await manager.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`sha256:${fileSha256}`]);
+      const found = await manager
+        .getRepository(DocumentEntity)
+        .createQueryBuilder("d")
+        .select(["d.id", "d.originalFilename", "d.make", "d.model", "d.year", "d.currentRepository", "d.uploadedBy"])
+        .where("d.file_sha256 = :sha", { sha: fileSha256 })
+        .andWhere("d.current_repository NOT IN (:...gone)", {
+          gone: [DocumentRepository.REJECTED, DocumentRepository.ARCHIVED]
+        })
+        .orderBy("d.uploaded_at", "DESC")
+        .getOne();
+      if (found) return found;
+      await manager.getRepository(DocumentEntity).insert({
+        id: documentId,
+        originalFilename: file.originalname,
+        s3Path: s3Key,
+        currentRepository: DocumentRepository.PENDING_REVIEW,
+        processingStatus: ProcessingStatus.UPLOADED,
+        uploadedBy: userId,
+        fileSha256
+      });
+      return null;
+    });
+
     if (existing) {
       this.logger.warn(
         `uploadDocument duplicate blocked sha256=${fileSha256} existingId=${existing.id} repository=${existing.currentRepository}`
@@ -93,27 +175,17 @@ export class DocumentsService {
       });
     }
 
-    const documentId = uuidv4();
-    const s3Key = `private-session/${documentId}/original.pdf`;
     this.logger.log(
       `uploadDocument start documentId=${documentId} userId=${userId} filename="${file.originalname}" sizeBytes=${file.size} mime=${file.mimetype}`
     );
-
-    this.logger.log(`uploadDocument s3 put -> ${s3Key}`);
-    await this.s3Service.uploadFile(s3Key, file.buffer, file.mimetype);
+    try {
+      await this.s3Service.uploadFile(s3Key, file.buffer, file.mimetype);
+    } catch (err) {
+      // Do not leave a row (which would also block a retry as a "duplicate") without its file.
+      await this.documentsRepository.delete({ id: documentId }).catch(() => undefined);
+      throw err;
+    }
     this.logger.log(`uploadDocument s3 put done documentId=${documentId}`);
-
-    const document = this.documentsRepository.create({
-      id: documentId,
-      originalFilename: file.originalname,
-      s3Path: s3Key,
-      currentRepository: DocumentRepository.PENDING_REVIEW,
-      processingStatus: ProcessingStatus.UPLOADED,
-      uploadedBy: userId,
-      fileSha256
-    });
-    await this.documentsRepository.save(document);
-    this.logger.log(`uploadDocument postgres row created documentId=${documentId}`);
 
     if (!process.env.AI_SERVICE_URL) {
       this.logger.error(
@@ -134,7 +206,6 @@ export class DocumentsService {
         this.logger.error(`Act 1 trigger failed for ${documentId}: ${err?.message ?? err}`)
       );
 
-    this.logger.log(`uploadDocument done documentId=${documentId}`);
     return {
       documentId,
       filename: file.originalname,
@@ -181,7 +252,10 @@ export class DocumentsService {
         )
       : [];
     const countById = new Map(counts.map((c) => [c.id, Number(c.n)]));
-    const enriched = data.map((doc) => ({ ...doc, coverageCount: countById.get(doc.id) ?? 0 }));
+    const enriched = data.map((doc) => ({
+      ...forViewer(doc, viewer),
+      coverageCount: countById.get(doc.id) ?? 0
+    }));
     return { data: enriched, total, page, limit };
   }
 
@@ -204,18 +278,31 @@ export class DocumentsService {
     if (!isStaff(viewer) && document.uploadedBy !== viewer?.userId) {
       throw new NotFoundException("Document not found");
     }
-    return document;
+    return forViewer(document, viewer);
   }
 
   /**
-   * A driver may open a PDF they uploaded, or the warranty cited in one of their own defects
-   * (the "View in PDF" evidence panel). Nothing else.
+   * A driver may open a PDF they uploaded, or the warranty actually CITED in one of
+   * their own defects (the "View in PDF" evidence panel): the defect has a verdict
+   * and at least one of its answers quotes a clause from this document. A defect
+   * with no clause found does not unlock the PDF.
    */
   async assertCanOpenFile(id: string, viewer?: Viewer) {
     const document = await this.getDocument(id);
     if (isStaff(viewer) || document.uploadedBy === viewer?.userId) return document;
     const rows = await this.dataSource.query(
-      `SELECT 1 FROM defects WHERE document_id = $1 AND created_by = $2 LIMIT 1`,
+      `SELECT 1
+         FROM defects d
+        WHERE d.document_id = $1
+          AND d.created_by = $2
+          AND d.primary_decision IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM defect_messages m
+             WHERE m.defect_id = d.id
+               AND m.role = 'assistant'
+               AND jsonb_typeof(m.evidence_json->'clause_results') = 'array'
+               AND jsonb_array_length(m.evidence_json->'clause_results') > 0)
+        LIMIT 1`,
       [id, viewer?.userId ?? null]
     );
     if (!rows.length) throw new NotFoundException("Document not found");

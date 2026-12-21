@@ -12,22 +12,29 @@ from .openai_client import get_openai_client
 logger = logging.getLogger("embedding")
 
 
+EMBED_BATCH = 256  # inputs per OpenAI embeddings request (API limit 2048 inputs / 300k tokens)
+
+
 def embed_texts(texts: list[str], document_id: str | None = None) -> list[list[float]]:
     if not texts:
         return []
     client = get_openai_client()
-    response = client.embeddings.create(model="text-embedding-3-small", input=texts)
-    usage = getattr(response, "usage", None)
-    if usage:
-        record_cost(
-            stage="embedding",
-            provider="openai",
-            model="text-embedding-3-small",
-            document_id=document_id,
-            input_tokens=getattr(usage, "total_tokens", None) or getattr(usage, "prompt_tokens", None),
-            output_tokens=0,
-        )
-    return [item.embedding for item in response.data]
+    vectors: list[list[float]] = []
+    for start in range(0, len(texts), EMBED_BATCH):
+        batch = texts[start:start + EMBED_BATCH]
+        response = client.embeddings.create(model="text-embedding-3-small", input=batch)
+        usage = getattr(response, "usage", None)
+        if usage:
+            record_cost(
+                stage="embedding",
+                provider="openai",
+                model="text-embedding-3-small",
+                document_id=document_id,
+                input_tokens=getattr(usage, "total_tokens", None) or getattr(usage, "prompt_tokens", None),
+                output_tokens=0,
+            )
+        vectors.extend(item.embedding for item in response.data)
+    return vectors
 
 
 def prepare_chunks_for_upsert(

@@ -24,6 +24,10 @@ const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : v ? new Date(
  * Aggregates for the analytics page. Everything is computed in SQL; no
  * document rows (and none of their large JSON columns) are loaded.
  */
+/** A cost_events row that belongs to document processing (Act 1 / Act 2), not to answering. */
+const PROCESSING_ROW =
+  "document_id IS NOT NULL AND session_id IS NULL AND defect_id IS NULL AND stage <> 'why_matched'";
+
 @Injectable()
 export class AnalyticsService {
   constructor(private readonly dataSource: DataSource) {}
@@ -264,10 +268,20 @@ export class AnalyticsService {
           COALESCE(SUM(usd_cost) FILTER (WHERE created_at >= date_trunc('day', NOW())), 0)::float AS today,
           COALESCE(SUM(usd_cost) FILTER (WHERE created_at >= date_trunc('month', NOW())), 0)::float AS month,
           COALESCE(SUM(usd_cost), 0)::float AS all_time,
+          -- Chat cost = rows the ai-service tagged with a chat session; divided by
+          -- the chat replies sent since tagging began (older rows carry no tag).
           COALESCE(SUM(usd_cost) FILTER (WHERE session_id IS NOT NULL), 0)::float AS chat_usd,
-          COALESCE(SUM(usd_cost) FILTER (WHERE document_id IS NOT NULL), 0)::float AS doc_usd,
-          COUNT(DISTINCT document_id)::int AS doc_count,
-          (SELECT COUNT(*) FROM query_messages WHERE role = 'user')::int AS questions
+          (SELECT COUNT(*) FROM query_messages m
+             WHERE m.role = 'assistant'
+               AND m.created_at >= COALESCE(
+                 (SELECT MIN(created_at) FROM cost_events WHERE session_id IS NOT NULL), NOW()))::int AS chat_replies,
+          -- Document processing only: not a defect answer, not a chat turn.
+          COALESCE(SUM(usd_cost) FILTER (
+            WHERE document_id IS NOT NULL AND defect_id IS NULL AND session_id IS NULL AND stage <> 'why_matched'
+          ), 0)::float AS doc_usd,
+          COUNT(DISTINCT document_id) FILTER (
+            WHERE defect_id IS NULL AND session_id IS NULL AND stage <> 'why_matched'
+          )::int AS doc_count
         FROM cost_events`),
       this.q(`
         SELECT stage, COALESCE(SUM(usd_cost), 0)::float AS usd, COUNT(*)::int AS calls
@@ -283,15 +297,14 @@ export class AnalyticsService {
         LEFT JOIN cost_events c ON c.created_at >= days.day AND c.created_at < days.day + INTERVAL '1 day'
         GROUP BY days.day
         ORDER BY days.day ASC`),
-      // Unit costs over the last 30 days. Document-processing calls are the
-      // ones tagged with a document (except why_matched, which runs when a
-      // defect is answered); everything else is answering drivers. Some
-      // processing calls are not tagged, so both figures are approximate.
+      // Unit costs over the last 30 days. Answer rows = tagged with a chat
+      // session or a defect (migration 013), or untagged legacy answer stages;
+      // everything else tagged with a document is processing.
       this.q(`
         SELECT
-          COALESCE(SUM(usd_cost) FILTER (WHERE document_id IS NOT NULL AND stage <> 'why_matched'), 0)::float AS proc_usd,
-          COUNT(DISTINCT document_id) FILTER (WHERE stage <> 'why_matched')::int AS proc_docs,
-          COALESCE(SUM(usd_cost) FILTER (WHERE document_id IS NULL OR stage = 'why_matched'), 0)::float AS answer_usd,
+          COALESCE(SUM(usd_cost) FILTER (WHERE ${PROCESSING_ROW}), 0)::float AS proc_usd,
+          COUNT(DISTINCT document_id) FILTER (WHERE ${PROCESSING_ROW})::int AS proc_docs,
+          COALESCE(SUM(usd_cost) FILTER (WHERE NOT (${PROCESSING_ROW})), 0)::float AS answer_usd,
           (SELECT COUNT(*) FROM defects WHERE created_at >= NOW() - INTERVAL '30 days')::int AS defects,
           (SELECT COUNT(*) FROM query_messages
              WHERE role = 'user' AND created_at >= NOW() - INTERVAL '30 days')::int AS questions,
@@ -301,7 +314,7 @@ export class AnalyticsService {
         WHERE created_at >= NOW() - INTERVAL '30 days'`)
     ]);
     const t = totals[0] || {};
-    const questions = num(t.questions);
+    const chatReplies = num(t.chat_replies);
     const docCount = num(t.doc_count);
     const u = unit[0] || {};
     const answers = num(u.defects) + num(u.questions);
@@ -309,7 +322,7 @@ export class AnalyticsService {
       todayUsd: round(num(t.today)),
       monthUsd: round(num(t.month)),
       allTimeUsd: round(num(t.all_time)),
-      avgPerQuestionUsd: questions > 0 ? round(num(t.chat_usd) / questions) : 0,
+      avgPerQuestionUsd: chatReplies > 0 ? round(num(t.chat_usd) / chatReplies) : 0,
       avgPerDocumentUsd: docCount > 0 ? round(num(t.doc_usd) / docCount) : 0,
       byStage: byStage.map((r) => ({ stage: r.stage, usd: round(num(r.usd)), calls: num(r.calls) })),
       byModel: byModel.map((r) => ({ model: r.model, usd: round(num(r.usd)), calls: num(r.calls) })),

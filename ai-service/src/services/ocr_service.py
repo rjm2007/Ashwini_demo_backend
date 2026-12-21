@@ -33,7 +33,7 @@ class OcrService:
         )
         self.reader = PDFReader(load_ocr_config())
 
-    def run_ocr(self, s3_path: str) -> dict[str, Any]:
+    def run_ocr(self, s3_path: str, document_id: str | None = None) -> dict[str, Any]:
         """Returns {pages: [{page, text}, ...]} for a PDF at s3_path."""
         logger.info("OCR start s3_path=%s method=%s", s3_path, self.method)
 
@@ -45,7 +45,7 @@ class OcrService:
                 tmp.write(obj["Body"].read())
                 tmp_path = tmp.name
 
-            pages = self.reader.extract(tmp_path, method=self.method)
+            pages = self.reader.extract(tmp_path, method=self.method, document_id=document_id)
             if not pages:
                 raise RuntimeError(
                     f"All OCR tiers failed for {s3_path} (method={self.method}). "
@@ -60,7 +60,8 @@ class OcrService:
                 total_chars,
                 self.method,
             )
-            return {"pages": pages, "ocr_method": self.method}
+            return {"pages": pages, "ocr_method": self.method,
+                    "ocr_tier": getattr(self.reader, "last_tier", None)}
 
         finally:
             if tmp_path and os.path.exists(tmp_path):

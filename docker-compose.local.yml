@@ -10,6 +10,8 @@ services:
   minio:
     image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z  # community MinIO fork; minio/minio is no longer on Docker Hub
     container_name: warranty-minio
+    restart: unless-stopped
+    mem_limit: 256m
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: localdemo
