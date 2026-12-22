@@ -11,6 +11,7 @@ import { InjectRepository } from "@nestjs/typeorm";
 import { DataSource, EntityManager, In, Repository } from "typeorm";
 import { UserRole } from "../../common/enums/user-role.enum";
 import { normalizeMake, normalizeModel, vehicleKey } from "../../common/vehicle-key";
+import { DETECTED_VIN_SQL } from "../../common/warranty-kind";
 import { DocumentsService } from "../documents/documents.service";
 import { DocumentEntity } from "../documents/entities/document.entity";
 import { DocumentRepository, ProcessingStatus } from "../documents/entities/document-status.enum";
@@ -73,19 +74,29 @@ export class ReviewService {
     // Source of truth is the documents table: a doc enters the queue
     // as soon as the AI pipeline marks it ready_for_review. The review
     // row is created lazily when someone takes the first action.
+    // Uploads are indexed straight after reading (so the uploader can use them), so a
+    // document waiting for review may already be indexing or fully processed.
+    const reviewable = [
+      ProcessingStatus.AWAITING_CERTIFICATION,
+      ProcessingStatus.READY_FOR_REVIEW,
+      ProcessingStatus.SCHEMA_EXTRACTION,
+      ProcessingStatus.EMBEDDING,
+      ProcessingStatus.PROCESSING_COMPLETE
+    ];
     const documents = await this.documentsRepository.find({
-      where: [
-        {
-          processingStatus: ProcessingStatus.AWAITING_CERTIFICATION,
-          currentRepository: DocumentRepository.PENDING_REVIEW
-        },
-        {
-          processingStatus: ProcessingStatus.READY_FOR_REVIEW,
-          currentRepository: DocumentRepository.PENDING_REVIEW
-        }
-      ],
+      where: reviewable.map((processingStatus) => ({
+        processingStatus,
+        currentRepository: DocumentRepository.PENDING_REVIEW
+      })),
       order: { uploadedAt: "DESC" }
     });
+    const vinRows: Array<{ id: string; vin: string | null }> = documents.length
+      ? await this.dataSource.query(
+          `SELECT d.id, ${DETECTED_VIN_SQL} AS vin FROM documents d WHERE d.id = ANY($1::uuid[])`,
+          [documents.map((d) => d.id)]
+        )
+      : [];
+    const detectedVin = new Map(vinRows.map((r) => [r.id, r.vin]));
 
     const documentIds = documents.map((doc) => doc.id);
     const reviews =
@@ -101,6 +112,16 @@ export class ReviewService {
       model: doc.model ?? null,
       year: doc.year ?? null,
       warrantyType: doc.warrantyType ?? null,
+      warrantyKind: doc.warrantyKind || "regular",
+      assetType: doc.assetType ?? null,
+      vin: doc.ownerVin ?? null,
+      vinDetected: !!detectedVin.get(doc.id),
+      // Red flag for the reviewer: a VIN in a warranty marked Regular (shared once certified).
+      // Stays on even when the uploader answered "Regular": the reviewer decides.
+      vinFoundButRegular: (doc.warrantyKind || "regular") === "regular" && !!detectedVin.get(doc.id),
+      ownerConfirmedKind: !!doc.kindConfirmed,
+      processingStatus: doc.processingStatus,
+      usableByOwner: doc.processingStatus === ProcessingStatus.PROCESSING_COMPLETE,
       country: doc.country ?? null,
       finalStatus: reviewByDocId.get(doc.id)?.finalStatus ?? ReviewFinalStatus.IN_REVIEW,
       updatedAt: reviewByDocId.get(doc.id)?.updatedAt ?? doc.updatedAt
@@ -276,6 +297,7 @@ export class ReviewService {
   async adminApprove(documentId: string, userId: string, comment?: string) {
     this.logger.log(`adminApprove start documentId=${documentId} userId=${userId}`);
     let saved!: ReviewEntity;
+    let alreadyIndexed = false;
     try {
       saved = await this.dataSource.transaction(async (manager) => {
         const document = await this.lockDocument(manager, documentId);
@@ -305,8 +327,13 @@ export class ReviewService {
           s3Path: toKey,
           currentRepository: DocumentRepository.CERTIFIED,
           warrantyType,
-          duplicateOf: null
+          duplicateOf: null,
+          // Certifying is the team's confirmation of the kind (Regular = shared in the library).
+          kindConfirmed: true
         });
+        alreadyIndexed = (
+          [ProcessingStatus.PROCESSING_COMPLETE, ProcessingStatus.SCHEMA_EXTRACTION, ProcessingStatus.EMBEDDING] as string[]
+        ).includes(document.processingStatus);
         review.adminId = userId;
         review.adminApprovedAt = new Date();
         review.adminComment = comment;
@@ -322,6 +349,12 @@ export class ReviewService {
       await this.setQdrantRepository(documentId, DocumentRepository.CERTIFIED);
     } catch (err: any) {
       this.logger.warn(`adminApprove Qdrant flip skipped (Act 2 will index): ${err?.message ?? err}`);
+    }
+    // Act 2 labels its points with the repository Postgres has when it writes them,
+    // so a document still indexing ends up "certified" too.
+    if (alreadyIndexed) {
+      this.logger.log(`adminApprove ${documentId} already indexed: repository relabelled, no second Act 2`);
+      return saved;
     }
 
     const processPath = `/internal/process/${documentId}`;
@@ -569,15 +602,18 @@ export class ReviewService {
    */
   private async findCertifiedSameVehicle(
     manager: EntityManager,
-    doc: Pick<DocumentEntity, "id" | "make" | "model" | "year">
+    doc: Pick<DocumentEntity, "id" | "make" | "model" | "year"> & { warrantyKind?: string }
   ): Promise<VehicleCandidate[]> {
+    // The duplicate rule is for Regular warranties only: two owners of the same model
+    // each keep their own Extended warranty.
+    if ((doc.warrantyKind || "regular") !== "regular") return [];
     const myMake = normalizeMake(doc.make);
     const myModel = normalizeModel(doc.model);
     if (!myMake || doc.year === null || doc.year === undefined) return [];
     const rows: Array<Record<string, any>> = await manager.query(
       `SELECT id, original_filename, make, model, year
          FROM documents
-        WHERE current_repository = 'certified' AND id <> $1 AND year = $2::int
+        WHERE current_repository = 'certified' AND warranty_kind = 'regular' AND id <> $1 AND year = $2::int
         ORDER BY uploaded_at ASC`,
       [doc.id, doc.year]
     );
@@ -633,8 +669,9 @@ export class ReviewService {
    */
   async determineWarrantyType(
     manager: EntityManager,
-    doc: Pick<DocumentEntity, "id" | "make" | "model" | "year">
+    doc: Pick<DocumentEntity, "id" | "make" | "model" | "year"> & { warrantyKind?: string }
   ): Promise<"standard" | "non_standard"> {
+    if ((doc.warrantyKind || "regular") === "extended") return "non_standard";
     if (!doc.make) return "standard";
     const candidates = await this.findCertifiedSameVehicle(manager, doc);
     return candidates.length > 0 ? "non_standard" : "standard";
@@ -692,9 +729,8 @@ export class ReviewService {
     }
 
     if (response.status === 404) {
-      // Vectors are only written in Act 2 (after certification), so a document that is
-      // still in review has nothing to relabel. Act 2 writes chunks with the current
-      // repository, so skipping here loses nothing.
+      // No chunks yet: Act 2 (which runs right after reading) has not written any.
+      // Act 2 writes chunks with the current repository, so skipping here loses nothing.
       this.logger.log(`Qdrant flip skipped (no chunks yet) documentId=${documentId} repository=${repository}`);
       return;
     }

@@ -78,7 +78,7 @@ export class DefectsController {
   @Post()
   @Roles(UserRole.ADMIN, UserRole.REVIEWER, UserRole.USER)
   async create(@Body() createDto: CreateDefectDto, @Req() req: Request & { user?: any }) {
-    return this.defectsService.create(createDto, req.user?.userId);
+    return this.defectsService.create(createDto, req.user?.userId, req.user);
   }
 
   @Post(":id/messages")
@@ -88,6 +88,6 @@ export class DefectsController {
     @Body() messageDto: SendDefectMessageDto,
     @Req() req: Request & { user?: any }
   ) {
-    return this.defectsService.addMessage(id, messageDto.content, req.user?.userId);
+    return this.defectsService.addMessage(id, messageDto.content, req.user?.userId, req.user);
   }
 }

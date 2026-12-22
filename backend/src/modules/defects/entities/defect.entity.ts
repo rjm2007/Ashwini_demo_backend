@@ -14,6 +14,10 @@ export class DefectEntity {
   @Column({ name: "document_id", type: "uuid" })
   documentId!: string;
 
+  /** The saved vehicle this defect was filed for (migration 014), if any. */
+  @Column({ name: "vehicle_id", type: "uuid", nullable: true })
+  vehicleId?: string | null;
+
   @Column({ name: "created_by", type: "uuid" })
   createdBy!: string;
 

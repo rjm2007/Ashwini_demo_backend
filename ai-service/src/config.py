@@ -64,6 +64,9 @@ class Settings(BaseSettings):
     # contextual_batch_size chunks per LLM call (one call per chunk below it).
     contextual_batch_threshold: int = 60
     contextual_batch_size: int = 10
+    # Run Act 2 (index) right after Act 1 (read), without waiting for certification, so an
+    # uploader can use their own warranty at once (client decision 2026-12-22).
+    auto_index_after_parse: bool = True
     # Re-queue documents left in a running status by a restart (once per doc per restart).
     enable_startup_sweeper: bool = True
     startup_sweep_delay_s: int = 30

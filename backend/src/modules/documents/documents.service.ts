@@ -7,6 +7,9 @@ import { AI_TIMEOUT, aiFetch, aiServiceUrl } from "../../common/ai/ai-service";
 import { DocumentEntity } from "./entities/document.entity";
 import { DocumentRepository, ProcessingStatus } from "./entities/document-status.enum";
 import { UserRole } from "../../common/enums/user-role.enum";
+import { normalizeMake, normalizeModel } from "../../common/vehicle-key";
+import { DETECTED_VIN_SQL, isValidVin, LIVE_REPOSITORIES, normalizeVin } from "../../common/warranty-kind";
+import { VehiclesService } from "../vehicles/vehicles.service";
 
 /** Who is asking. Drivers (role "user") only ever see documents they uploaded themselves. */
 export type Viewer = { userId?: string; role?: string };
@@ -21,6 +24,118 @@ function forViewer<T extends { errorMessage?: string | null }>(doc: T, viewer?: 
 }
 import { S3Service } from "./s3.service";
 import { ListDocumentsDto } from "./dto/list-documents.dto";
+import { LibraryQueryDto } from "./dto/library.dto";
+import { SetWarrantyKindDto } from "./dto/warranty-kind.dto";
+
+/** What the uploader told us about the warranty (all optional except the kind). */
+export type UploadOptions = {
+  warrantyKind: "regular" | "extended";
+  assetType?: string | null;
+  vehicleId?: string | null;
+  make?: string | null;
+  model?: string | null;
+  year?: number | null;
+  vin?: string | null;
+  purchaseDate?: string | null;
+};
+
+/** At most this many pinned library warranties per user. */
+export const MAX_PINS = 10;
+
+/**
+ * Coverage term range of a warranty, from its extracted parts (shortest–longest months and miles),
+ * plus when it was certified. Expects aliases d (documents) and r (reviews).
+ */
+const LIBRARY_TERM_SQL = `
+  (SELECT MIN((cp->>'duration_months')::numeric) FROM jsonb_array_elements(
+     CASE WHEN jsonb_typeof(d.master_schema_json->'coverage_components') = 'array'
+          THEN d.master_schema_json->'coverage_components' ELSE '[]'::jsonb END) e,
+     LATERAL (SELECT e->'coverage_period' AS cp) x
+   WHERE (cp->>'duration_months') ~ '^[0-9]+(\\.[0-9]+)?$') AS term_min_months,
+  (SELECT MAX((cp->>'duration_months')::numeric) FROM jsonb_array_elements(
+     CASE WHEN jsonb_typeof(d.master_schema_json->'coverage_components') = 'array'
+          THEN d.master_schema_json->'coverage_components' ELSE '[]'::jsonb END) e,
+     LATERAL (SELECT e->'coverage_period' AS cp) x
+   WHERE (cp->>'duration_months') ~ '^[0-9]+(\\.[0-9]+)?$') AS term_max_months,
+  (SELECT MIN((cp->>'mileage_limit')::numeric) FROM jsonb_array_elements(
+     CASE WHEN jsonb_typeof(d.master_schema_json->'coverage_components') = 'array'
+          THEN d.master_schema_json->'coverage_components' ELSE '[]'::jsonb END) e,
+     LATERAL (SELECT e->'coverage_period' AS cp) x
+   WHERE (cp->>'mileage_limit') ~ '^[0-9]+(\\.[0-9]+)?$') AS term_min_miles,
+  (SELECT MAX((cp->>'mileage_limit')::numeric) FROM jsonb_array_elements(
+     CASE WHEN jsonb_typeof(d.master_schema_json->'coverage_components') = 'array'
+          THEN d.master_schema_json->'coverage_components' ELSE '[]'::jsonb END) e,
+     LATERAL (SELECT e->'coverage_period' AS cp) x
+   WHERE (cp->>'mileage_limit') ~ '^[0-9]+(\\.[0-9]+)?$') AS term_max_miles,
+  r.admin_approved_at AS certified_at`;
+
+const numOrNull = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+
+/** `term` on a library row: null when the extraction found no time or mileage limits. */
+function libraryTerm(r: Record<string, any>) {
+  const t = {
+    minMonths: numOrNull(r.term_min_months),
+    maxMonths: numOrNull(r.term_max_months),
+    minMiles: numOrNull(r.term_min_miles),
+    maxMiles: numOrNull(r.term_max_miles)
+  };
+  return Object.values(t).every((v) => v === null) ? null : t;
+}
+
+type ReviewInfo = {
+  status: string | null;
+  rejectionReason: string | null;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  certifiedBy: string | null;
+  certifiedAt: string | null;
+  rejectedBy: string | null;
+  rejectedAt: string | null;
+};
+
+/**
+ * Review state, reviewer/admin names and times, and how many defects used the document
+ * (as the chosen warranty or as one of the warranties checked for a vehicle). Alias d = documents.
+ */
+const REVIEW_INFO_SQL = `
+  (SELECT jsonb_build_object(
+            'status', r.final_status::text,
+            'rejectionReason', r.rejection_reason,
+            'reviewedBy', ru.name, 'reviewedAt', r.reviewer_approved_at,
+            'certifiedBy', au.name, 'certifiedAt', r.admin_approved_at,
+            'rejectedBy', xu.name,
+            'rejectedAt', CASE WHEN r.final_status = 'rejected' THEN r.updated_at END)
+     FROM reviews r
+     LEFT JOIN users ru ON ru.id = r.reviewer_id
+     LEFT JOIN users au ON au.id = r.admin_id
+     LEFT JOIN users xu ON xu.id = r.rejected_by
+    WHERE r.document_id = d.id LIMIT 1) AS review_info,
+  (SELECT COUNT(*)::int FROM defects f
+    WHERE f.document_id = d.id
+       OR f.context_json->'checked_warranties' @> jsonb_build_array(jsonb_build_object('documentId', d.id::text))
+  ) AS used_in_defects`;
+
+/** A certified Regular warranty: shared with every driver (library, PDF, defects). */
+export function isLibraryDocument(doc: { currentRepository?: string; warrantyKind?: string }) {
+  return doc.currentRepository === DocumentRepository.CERTIFIED && (doc.warrantyKind || "regular") === "regular";
+}
+
+/** Light fields another driver may see of a library warranty (no file name, uploader or VIN). */
+function libraryView(doc: DocumentEntity) {
+  return {
+    id: doc.id,
+    make: doc.make ?? null,
+    model: doc.model ?? null,
+    year: doc.year ?? null,
+    country: doc.country ?? null,
+    assetType: doc.assetType ?? null,
+    warrantyKind: doc.warrantyKind,
+    documentType: doc.documentType ?? null,
+    currentRepository: doc.currentRepository,
+    processingStatus: doc.processingStatus,
+    yours: false
+  };
+}
 
 @Injectable()
 export class DocumentsService {
@@ -30,7 +145,8 @@ export class DocumentsService {
     @InjectRepository(DocumentEntity)
     private readonly documentsRepository: Repository<DocumentEntity>,
     private readonly s3Service: S3Service,
-    private readonly dataSource: DataSource
+    private readonly dataSource: DataSource,
+    private readonly vehiclesService: VehiclesService
   ) {}
 
   /** Records a blocked duplicate for the review analytics. Never throws. */
@@ -114,7 +230,96 @@ export class DocumentsService {
     }
   }
 
-  async uploadDocument(file: Express.Multer.File, userId: string, documentType?: string, role?: string) {
+  /** 409 body for a refused upload. `existing` only carries what this caller may see. */
+  private uploadConflict(
+    code: "already_on_platform" | "already_uploaded_by_you" | "already_rejected",
+    message: string,
+    existing?: Record<string, any> | null
+  ) {
+    return new ConflictException({
+      statusCode: 409,
+      code,
+      message,
+      existing: existing ?? null,
+      // Older clients read duplicateOf.
+      duplicateOf: existing
+        ? { documentId: existing.documentId ?? null, filename: existing.filename ?? null, make: existing.make ?? null,
+            model: existing.model ?? null, year: existing.year ?? null, status: existing.status ?? null }
+        : null
+    });
+  }
+
+  /** The certified, indexed Regular warranty for this make+model+year, if the library has one. */
+  async findLibraryMatch(make?: string | null, model?: string | null, year?: number | null) {
+    const mk = normalizeMake(make);
+    const md = normalizeModel(model);
+    if (!mk || !md || year === null || year === undefined) return null;
+    const rows: Array<Record<string, any>> = await this.dataSource.query(
+      `SELECT id, make, model, year, asset_type, processing_status::text AS status
+         FROM documents
+        WHERE current_repository = 'certified' AND warranty_kind = 'regular' AND year = $1::int
+        ORDER BY uploaded_at ASC`,
+      [year]
+    );
+    const hit = rows.find((r) => normalizeMake(r.make) === mk && normalizeModel(r.model) === md);
+    return hit
+      ? { documentId: hit.id, make: hit.make, model: hit.model, year: hit.year, assetType: hit.asset_type,
+          warrantyKind: "regular", status: "certified", usable: hit.status === ProcessingStatus.PROCESSING_COMPLETE }
+      : null;
+  }
+
+  async uploadDocument(
+    file: Express.Multer.File,
+    userId: string,
+    documentType?: string,
+    role?: string,
+    options: UploadOptions = { warrantyKind: "regular" }
+  ) {
+    const opts: UploadOptions = { ...options };
+    const warnings: string[] = [];
+
+    // A saved vehicle fills whatever the form left out.
+    let vehicleId: string | null = null;
+    if (opts.vehicleId) {
+      const v = await this.vehiclesService.getOwned(opts.vehicleId, userId);
+      vehicleId = v.id;
+      opts.assetType = opts.assetType ?? v.assetType;
+      opts.make = opts.make ?? v.make;
+      opts.model = opts.model ?? v.model;
+      opts.year = opts.year ?? v.year ?? null;
+      opts.vin = opts.vin ?? v.vin ?? null;
+      opts.purchaseDate = opts.purchaseDate ?? v.purchaseDate ?? null;
+    }
+    if (opts.vin) {
+      const vin = normalizeVin(opts.vin);
+      if (!vin || !isValidVin(vin)) {
+        throw new BadRequestException("The VIN / serial number must be 4 to 32 letters or digits.");
+      }
+      opts.vin = vin;
+    }
+    if (opts.warrantyKind === "extended" && !opts.vin) {
+      // Allowed (it stays private to the uploader), but it can't be tied to one truck.
+      warnings.push("no_vin");
+    }
+
+    // Regular warranty already in the library for this make+model+year: point to it.
+    if (opts.warrantyKind === "regular") {
+      const match = await this.findLibraryMatch(opts.make, opts.model, opts.year);
+      if (match) {
+        await this.recordDuplicateEvent({
+          kind: "vehicle",
+          attemptedFilename: file.originalname,
+          existingDocumentId: match.documentId,
+          userId: userId || null
+        });
+        throw this.uploadConflict(
+          "already_on_platform",
+          `The warranty for ${match.make} ${match.model} ${match.year} is already on the platform. You can open it and use it for your defects.`,
+          match
+        );
+      }
+    }
+
     await this.inspectPdf(file);
 
     // Exact re-upload check by file content. Filenames are NOT compared:
@@ -124,20 +329,53 @@ export class DocumentsService {
     const fileSha256 = createHash("sha256").update(file.buffer).digest("hex");
     const documentId = uuidv4();
     const s3Key = `private-session/${documentId}/original.pdf`;
+    const declared =
+      opts.make || opts.model || opts.year
+        ? { declared_vehicle: { make: opts.make ?? null, model: opts.model ?? null, year: opts.year ?? null } }
+        : {};
 
-    const existing = await this.dataSource.transaction(async (manager) => {
+    const refusal = await this.dataSource.transaction(async (manager) => {
       await manager.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`sha256:${fileSha256}`]);
-      const found = await manager
-        .getRepository(DocumentEntity)
-        .createQueryBuilder("d")
-        .select(["d.id", "d.originalFilename", "d.make", "d.model", "d.year", "d.currentRepository", "d.uploadedBy"])
-        .where("d.file_sha256 = :sha", { sha: fileSha256 })
-        .andWhere("d.current_repository NOT IN (:...gone)", {
-          gone: [DocumentRepository.REJECTED, DocumentRepository.ARCHIVED]
-        })
-        .orderBy("d.uploaded_at", "DESC")
-        .getOne();
-      if (found) return found;
+      const same: Array<Record<string, any>> = await manager.query(
+        `SELECT id, original_filename, make, model, year, asset_type, warranty_kind,
+                current_repository::text AS repository, uploaded_by
+           FROM documents
+          WHERE file_sha256 = $1 AND current_repository <> 'archived'
+          ORDER BY uploaded_at DESC`,
+        [fileSha256]
+      );
+      const staff = isStaff({ role });
+      const mine = same.find((d) => d.uploaded_by === userId && d.repository !== DocumentRepository.REJECTED);
+      if (mine) {
+        return this.uploadConflict("already_uploaded_by_you", "You already uploaded this file. You'll find it in My Warranties.", {
+          documentId: mine.id, filename: mine.original_filename, make: mine.make, model: mine.model, year: mine.year,
+          assetType: mine.asset_type, warrantyKind: mine.warranty_kind, status: mine.repository
+        });
+      }
+      const rejected = same.find((d) => d.repository === DocumentRepository.REJECTED);
+      if (rejected) {
+        return this.uploadConflict(
+          "already_rejected",
+          "Our team already reviewed and rejected this file, so it can't be uploaded again. If you think this is a mistake, please contact support.",
+          staff ? { documentId: rejected.id, filename: rejected.original_filename, status: rejected.repository } : null
+        );
+      }
+      // Only a SHARED copy (certified Regular) blocks another driver. Someone else's
+      // upload that is still in review, or their private Extended one, does not: this
+      // driver may upload their own copy and use it at once (review catches duplicates).
+      const shared = same.find((d) => d.warranty_kind === "regular" && d.repository === DocumentRepository.CERTIFIED);
+      if (shared) {
+        return this.uploadConflict(
+          "already_on_platform",
+          "This warranty is already on the platform. You can open it and use it for your defects.",
+          {
+            documentId: shared.id,
+            filename: staff ? shared.original_filename : null,
+            make: shared.make, model: shared.model, year: shared.year, assetType: shared.asset_type,
+            warrantyKind: "regular", status: "certified"
+          }
+        );
+      }
       await manager.getRepository(DocumentEntity).insert({
         id: documentId,
         originalFilename: file.originalname,
@@ -145,38 +383,36 @@ export class DocumentsService {
         currentRepository: DocumentRepository.PENDING_REVIEW,
         processingStatus: ProcessingStatus.UPLOADED,
         uploadedBy: userId,
-        fileSha256
+        fileSha256,
+        warrantyKind: opts.warrantyKind,
+        assetType: opts.assetType ?? null,
+        ownerVin: opts.vin ?? null,
+        ownerPurchaseDate: opts.purchaseDate ?? null,
+        vehicleId,
+        metadataJson: declared,
+        make: opts.make ?? undefined,
+        model: opts.model ?? undefined,
+        year: opts.year ?? undefined
       });
       return null;
     });
 
-    if (existing) {
-      this.logger.warn(
-        `uploadDocument duplicate blocked sha256=${fileSha256} existingId=${existing.id} repository=${existing.currentRepository}`
-      );
-      await this.recordDuplicateEvent({
-        kind: "file_hash",
-        attemptedFilename: file.originalname,
-        existingDocumentId: existing.id,
-        userId: userId || null
-      });
-      throw new ConflictException({
-        statusCode: 409,
-        message: "This exact warranty file is already in the system.",
-        // Drivers never get another user's document id or file name, only the vehicle.
-        duplicateOf: {
-          documentId: isStaff({ role }) || existing.uploadedBy === userId ? existing.id : null,
-          filename: isStaff({ role }) || existing.uploadedBy === userId ? existing.originalFilename : null,
-          make: existing.make ?? null,
-          model: existing.model ?? null,
-          year: existing.year ?? null,
-          status: existing.currentRepository
-        }
-      });
+    if (refusal) {
+      const body = refusal.getResponse() as Record<string, any>;
+      this.logger.warn(`uploadDocument refused code=${body.code} sha256=${fileSha256} userId=${userId}`);
+      if (body.code === "already_on_platform") {
+        await this.recordDuplicateEvent({
+          kind: "file_hash",
+          attemptedFilename: file.originalname,
+          existingDocumentId: body.existing?.documentId ?? null,
+          userId: userId || null
+        });
+      }
+      throw refusal;
     }
 
     this.logger.log(
-      `uploadDocument start documentId=${documentId} userId=${userId} filename="${file.originalname}" sizeBytes=${file.size} mime=${file.mimetype}`
+      `uploadDocument start documentId=${documentId} userId=${userId} kind=${opts.warrantyKind} filename="${file.originalname}" sizeBytes=${file.size} mime=${file.mimetype}`
     );
     try {
       await this.s3Service.uploadFile(s3Key, file.buffer, file.mimetype);
@@ -186,6 +422,22 @@ export class DocumentsService {
       throw err;
     }
     this.logger.log(`uploadDocument s3 put done documentId=${documentId}`);
+
+    // Save the vehicle to "My Vehicles" so the driver never types it again.
+    if (!vehicleId) {
+      try {
+        const v = await this.vehiclesService.findOrCreateForUpload(userId, {
+          assetType: opts.assetType, make: opts.make, model: opts.model, year: opts.year,
+          vin: opts.vin, purchaseDate: opts.purchaseDate
+        });
+        if (v) {
+          vehicleId = v.id;
+          await this.documentsRepository.update(documentId, { vehicleId });
+        }
+      } catch (err: any) {
+        this.logger.warn(`uploadDocument could not save the vehicle for ${documentId}: ${err?.message ?? err}`);
+      }
+    }
 
     if (!process.env.AI_SERVICE_URL) {
       this.logger.error(
@@ -210,7 +462,11 @@ export class DocumentsService {
       documentId,
       filename: file.originalname,
       status: ProcessingStatus.UPLOADED,
-      message: "Document uploaded and queued for processing."
+      warrantyKind: opts.warrantyKind,
+      vehicleId,
+      warnings,
+      message:
+        "Uploaded. You can use it for your defects as soon as it has been read (about 1 to 3 minutes). Our team will also review it."
     };
   }
 
@@ -233,6 +489,12 @@ export class DocumentsService {
     if (filters.status) {
       query.andWhere("documents.processing_status = :status", { status: filters.status });
     }
+    if (filters.warrantyKind) {
+      query.andWhere("documents.warranty_kind = :kind", { kind: filters.warrantyKind });
+    }
+    if (filters.assetType) {
+      query.andWhere("documents.asset_type = :asset", { asset: filters.assetType });
+    }
     // Lists never send the large extracted JSON (schema, document tree): that was
     // ~20 KB per row. The coverage count the list shows is computed in SQL instead.
     const heavy = new Set(["masterSchemaJson", "documentTreeJson", "documentSectionsJson", "sectionExtractsJson", "aiSummaryText"]);
@@ -243,19 +505,25 @@ export class DocumentsService {
     query.select(light);
     query.orderBy("documents.uploaded_at", "DESC").skip((page - 1) * limit).take(limit);
     const [data, total] = await query.getManyAndCount();
-    const counts: Array<{ id: string; n: number }> = data.length
+    const counts: Array<{ id: string; n: number; vin: string | null; review_info: ReviewInfo | null; used_in_defects: number }> = data.length
       ? await this.dataSource.query(
-          `SELECT id, CASE WHEN jsonb_typeof(master_schema_json->'coverage_components') = 'array'
-                     THEN jsonb_array_length(master_schema_json->'coverage_components') ELSE 0 END AS n
-             FROM documents WHERE id = ANY($1::uuid[])`,
+          `SELECT d.id, CASE WHEN jsonb_typeof(d.master_schema_json->'coverage_components') = 'array'
+                     THEN jsonb_array_length(d.master_schema_json->'coverage_components') ELSE 0 END AS n,
+                  ${DETECTED_VIN_SQL} AS vin,
+                  ${REVIEW_INFO_SQL}
+             FROM documents d WHERE d.id = ANY($1::uuid[])`,
           [data.map((d) => d.id)]
         )
       : [];
-    const countById = new Map(counts.map((c) => [c.id, Number(c.n)]));
-    const enriched = data.map((doc) => ({
-      ...forViewer(doc, viewer),
-      coverageCount: countById.get(doc.id) ?? 0
-    }));
+    const byId = new Map(counts.map((c) => [c.id, c]));
+    const enriched = data.map((doc) => {
+      const extra = byId.get(doc.id);
+      return {
+        ...forViewer(doc, viewer),
+        coverageCount: Number(extra?.n ?? 0),
+        ...this.uploaderFlags(doc, extra?.vin ?? null, extra?.review_info ?? null, viewer, extra?.used_in_defects)
+      };
+    });
     return { data: enriched, total, page, limit };
   }
 
@@ -275,10 +543,84 @@ export class DocumentsService {
   /** 404 (not 403) for a driver asking about someone else's document: do not reveal it exists. */
   async getDocumentFor(id: string, viewer?: Viewer) {
     const document = await this.getDocument(id);
+    if (isStaff(viewer) || document.uploadedBy === viewer?.userId) {
+      const [extra] = await this.dataSource.query(
+        `SELECT ${DETECTED_VIN_SQL} AS vin,
+                ${REVIEW_INFO_SQL}
+           FROM documents d WHERE d.id = $1`,
+        [id]
+      );
+      return {
+        ...forViewer(document, viewer),
+        ...this.uploaderFlags(document, extra?.vin ?? null, extra?.review_info ?? null, viewer, extra?.used_in_defects)
+      };
+    }
+    // Shared (certified Regular) warranties are open to every driver, without uploader details.
+    if (isLibraryDocument(document)) return libraryView(document);
+    throw new NotFoundException("Document not found");
+  }
+
+  /** Uploader or staff only (pipeline events, the "is this Extended?" answer). */
+  async getOwnDocumentFor(id: string, viewer?: Viewer) {
+    const document = await this.getDocument(id);
     if (!isStaff(viewer) && document.uploadedBy !== viewer?.userId) {
       throw new NotFoundException("Document not found");
     }
-    return forViewer(document, viewer);
+    return document;
+  }
+
+  /** Status words and flags the uploader's screens need. */
+  private uploaderFlags(
+    doc: DocumentEntity,
+    detectedVin: string | null,
+    info: ReviewInfo | null,
+    viewer?: Viewer,
+    usedInDefects?: number
+  ) {
+    const review = info?.status ?? null;
+    const live = (LIVE_REPOSITORIES as readonly string[]).includes(doc.currentRepository);
+    const reviewStatus =
+      doc.currentRepository === DocumentRepository.CERTIFIED
+        ? "certified"
+        : doc.currentRepository === DocumentRepository.REJECTED
+          ? "rejected"
+          : doc.currentRepository === DocumentRepository.ARCHIVED
+            ? "archived"
+            : review === "reviewer_approved"
+              ? "reviewer_approved"
+              : "in_review";
+    return {
+      usable: live && doc.processingStatus === ProcessingStatus.PROCESSING_COMPLETE,
+      reviewStatus,
+      vinDetected: !!detectedVin,
+      vin: doc.ownerVin ?? null,
+      purchaseDate: doc.ownerPurchaseDate ?? null,
+      // "We found a VIN in this warranty. Is it an Extended warranty?" (until answered or certified).
+      needsKindConfirmation:
+        (doc.warrantyKind || "regular") === "regular" &&
+        !!detectedVin &&
+        !doc.kindConfirmed &&
+        live &&
+        doc.currentRepository !== DocumentRepository.CERTIFIED,
+      // The reviewer's reason, shown to the uploader on a rejected upload.
+      rejectionReason: reviewStatus === "rejected" ? info?.rejectionReason ?? null : null,
+      // Who did what and when, and how many defects used it: staff only.
+      ...(isStaff(viewer)
+        ? {
+            history: {
+              uploadedAt: doc.uploadedAt ?? null,
+              reviewedBy: info?.reviewedBy ?? null,
+              reviewedAt: info?.reviewedAt ?? null,
+              certifiedBy: info?.certifiedBy ?? null,
+              certifiedAt: info?.certifiedAt ?? null,
+              rejectedBy: info?.rejectedBy ?? null,
+              rejectedAt: info?.rejectedAt ?? null
+            },
+            usedInDefects: Number(usedInDefects ?? 0)
+          }
+        : {}),
+      yours: true
+    };
   }
 
   /**
@@ -290,6 +632,7 @@ export class DocumentsService {
   async assertCanOpenFile(id: string, viewer?: Viewer) {
     const document = await this.getDocument(id);
     if (isStaff(viewer) || document.uploadedBy === viewer?.userId) return document;
+    if (isLibraryDocument(document)) return document;
     const rows = await this.dataSource.query(
       `SELECT 1
          FROM defects d
@@ -312,7 +655,10 @@ export class DocumentsService {
   async getPdfFile(id: string, viewer?: Viewer): Promise<{ buffer: Buffer; filename: string }> {
     const document = await this.assertCanOpenFile(id, viewer);
     const buffer = await this.s3Service.getObjectBuffer(document.s3Path);
-    return { buffer, filename: document.originalFilename || "warranty.pdf" };
+    const own = isStaff(viewer) || document.uploadedBy === viewer?.userId;
+    // Other drivers opening a shared warranty never see the uploader's file name.
+    const neutral = `warranty ${[document.make, document.model, document.year].filter(Boolean).join(" ")}`.trim() + ".pdf";
+    return { buffer, filename: own ? document.originalFilename || "warranty.pdf" : neutral };
   }
 
   async getPdfSignedUrl(id: string, viewer?: Viewer) {
@@ -320,6 +666,178 @@ export class DocumentsService {
     const document = await this.assertCanOpenFile(id, viewer);
     const url = await this.s3Service.getSignedUrl(document.s3Path, 300);
     return { url, expiresInSeconds: 300 };
+  }
+
+  /** Warranty Library: certified, indexed Regular warranties. Open to every role. */
+  async getLibrary(filters: LibraryQueryDto, viewer?: Viewer) {
+    const page = filters.page || 1;
+    const limit = filters.limit || 20;
+    // Filter parameters first ($1..$k), shared by the count query; then user, limit, offset.
+    const params: unknown[] = [];
+    const where = [
+      "d.current_repository = 'certified'",
+      "d.warranty_kind = 'regular'",
+      "d.processing_status = 'processing_complete'"
+    ];
+    const q = (filters.q ?? "").trim();
+    if (q) {
+      params.push(`%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+      const i = params.length;
+      where.push(`(d.make ILIKE $${i} OR d.model ILIKE $${i} OR CAST(d.year AS text) ILIKE $${i}
+                   OR CONCAT_WS(' ', d.make, d.model, CAST(d.year AS text)) ILIKE $${i})`);
+    }
+    if (filters.assetType) {
+      params.push(filters.assetType);
+      where.push(`d.asset_type = $${params.length}`);
+    }
+    const whereSql = where.join(" AND ");
+    const [{ total }] = await this.dataSource.query(`SELECT COUNT(*)::int AS total FROM documents d WHERE ${whereSql}`, params);
+    params.push(viewer?.userId ?? null, limit, (page - 1) * limit);
+    const userParam = params.length - 2;
+    const rows: Array<Record<string, any>> = await this.dataSource.query(
+      `SELECT d.id, d.make, d.model, d.year, d.asset_type, d.country, d.uploaded_at, d.original_filename,
+              u.name AS uploader_name,
+              CASE WHEN jsonb_typeof(d.master_schema_json->'coverage_components') = 'array'
+                   THEN jsonb_array_length(d.master_schema_json->'coverage_components') ELSE 0 END AS coverage_count,
+              ${LIBRARY_TERM_SQL},
+              EXISTS (SELECT 1 FROM warranty_pins p WHERE p.document_id = d.id AND p.user_id = $${userParam}::uuid) AS pinned
+         FROM documents d LEFT JOIN users u ON u.id = d.uploaded_by
+         LEFT JOIN reviews r ON r.document_id = d.id
+        WHERE ${whereSql}
+        ORDER BY LOWER(d.make), LOWER(d.model), d.year
+        LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
+    );
+    return { data: rows.map((r) => this.libraryRow(r, viewer)), total, page, limit };
+  }
+
+  private libraryRow(r: Record<string, any>, viewer?: Viewer) {
+    return {
+      documentId: r.id,
+      make: r.make,
+      model: r.model,
+      year: r.year === null || r.year === undefined ? null : Number(r.year),
+      assetType: r.asset_type ?? null,
+      country: r.country ?? null,
+      coverageCount: Number(r.coverage_count ?? 0),
+      term: libraryTerm(r),
+      certifiedAt: r.certified_at ?? null,
+      pinned: !!r.pinned,
+      ...(isStaff(viewer) ? { uploadedBy: r.uploader_name ?? null, filename: r.original_filename } : {})
+    };
+  }
+
+  async listPins(viewer?: Viewer) {
+    const rows: Array<Record<string, any>> = await this.dataSource.query(
+      `SELECT d.id, d.make, d.model, d.year, d.asset_type, d.country, d.original_filename, u.name AS uploader_name,
+              CASE WHEN jsonb_typeof(d.master_schema_json->'coverage_components') = 'array'
+                   THEN jsonb_array_length(d.master_schema_json->'coverage_components') ELSE 0 END AS coverage_count,
+              ${LIBRARY_TERM_SQL},
+              TRUE AS pinned
+         FROM warranty_pins p
+         JOIN documents d ON d.id = p.document_id
+         LEFT JOIN users u ON u.id = d.uploaded_by
+         LEFT JOIN reviews r ON r.document_id = d.id
+        WHERE p.user_id = $1
+          AND d.current_repository = 'certified' AND d.warranty_kind = 'regular'
+        ORDER BY p.created_at DESC`,
+      [viewer?.userId ?? null]
+    );
+    return rows.map((r) => this.libraryRow(r, viewer));
+  }
+
+  /** Pin a library warranty (at most MAX_PINS per user). */
+  async pin(documentId: string, viewer?: Viewer) {
+    const userId = viewer?.userId;
+    const doc = await this.getDocument(documentId);
+    if (!isLibraryDocument(doc)) {
+      throw new NotFoundException("Only warranties in the Warranty Library can be pinned.");
+    }
+    return this.dataSource.transaction(async (manager) => {
+      await manager.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`pins:${userId}`]);
+      const [{ n }] = await manager.query(
+        `SELECT COUNT(*)::int AS n FROM warranty_pins p JOIN documents d ON d.id = p.document_id
+          WHERE p.user_id = $1 AND d.current_repository = 'certified' AND d.warranty_kind = 'regular'`,
+        [userId]
+      );
+      const [{ already }] = await manager.query(
+        `SELECT EXISTS (SELECT 1 FROM warranty_pins WHERE user_id = $1 AND document_id = $2) AS already`,
+        [userId, documentId]
+      );
+      if (!already && n >= MAX_PINS) {
+        throw new BadRequestException(`You can pin at most ${MAX_PINS} warranties. Unpin one first.`);
+      }
+      await manager.query(
+        `INSERT INTO warranty_pins (user_id, document_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [userId, documentId]
+      );
+      return { documentId, pinned: true };
+    });
+  }
+
+  async unpin(documentId: string, viewer?: Viewer) {
+    await this.dataSource.query(`DELETE FROM warranty_pins WHERE user_id = $1 AND document_id = $2`, [
+      viewer?.userId,
+      documentId
+    ]);
+    return { documentId, pinned: false };
+  }
+
+  /**
+   * The uploader's (or staff's) answer to "We found a VIN. Is this an Extended warranty?".
+   * Not for certified warranties: a shared warranty changes kind only by archive + re-upload.
+   */
+  async setWarrantyKind(id: string, dto: SetWarrantyKindDto, viewer?: Viewer) {
+    await this.getOwnDocumentFor(id, viewer); // 404 for anyone but the uploader or staff
+    let vin: string | null | undefined;
+    if (dto.vin !== undefined) {
+      vin = normalizeVin(dto.vin);
+      if (vin && !isValidVin(vin)) {
+        throw new BadRequestException("The VIN / serial number must be 4 to 32 letters or digits.");
+      }
+    }
+    // Locked like reviewer-approve / certify, and re-checked under the lock: the kind can
+    // only change while the document still waits for the reviewer, never during or after
+    // the review (an approved Extended warranty must not turn into a shared Regular one).
+    const document = await this.dataSource.transaction(async (manager) => {
+      const doc = await manager.findOne(DocumentEntity, { where: { id }, lock: { mode: "pessimistic_write" } });
+      if (!doc) throw new NotFoundException("Document not found");
+      if (doc.currentRepository === DocumentRepository.CERTIFIED) {
+        throw new ConflictException(
+          "This warranty is already reviewed and certified, so its kind can't be changed here. Ask an admin."
+        );
+      }
+      if (doc.currentRepository !== DocumentRepository.PENDING_REVIEW) {
+        throw new ConflictException(`This warranty is ${doc.currentRepository}.`);
+      }
+      const [review] = await manager.query(`SELECT final_status::text AS status FROM reviews WHERE document_id = $1`, [id]);
+      if (review && review.status !== "in_review") {
+        throw new ConflictException(
+          "Our team has already approved this warranty in review, so its kind can't be changed now. Please contact support."
+        );
+      }
+      const patch: Partial<DocumentEntity> = { warrantyKind: dto.warrantyKind, kindConfirmed: true };
+      if (vin !== undefined) patch.ownerVin = vin;
+      if (dto.purchaseDate !== undefined) patch.ownerPurchaseDate = dto.purchaseDate;
+      await manager.update(DocumentEntity, { id }, patch);
+      return doc;
+    });
+
+    // Extended + VIN, uploaded by this user: link it to (or save) their vehicle.
+    const finalVin = vin !== undefined ? vin : document.ownerVin;
+    if (dto.warrantyKind === "extended" && finalVin && document.uploadedBy === viewer?.userId && !document.vehicleId) {
+      try {
+        const v = await this.vehiclesService.findOrCreateForUpload(document.uploadedBy, {
+          assetType: document.assetType, make: document.make, model: document.model, year: document.year ?? null,
+          vin: finalVin, purchaseDate: dto.purchaseDate ?? document.ownerPurchaseDate ?? null
+        });
+        if (v) await this.documentsRepository.update(id, { vehicleId: v.id });
+      } catch (err: any) {
+        this.logger.warn(`setWarrantyKind could not link a vehicle for ${id}: ${err?.message ?? err}`);
+      }
+    }
+    this.logger.log(`setWarrantyKind documentId=${id} kind=${dto.warrantyKind} by=${viewer?.userId}`);
+    return this.getDocumentFor(id, viewer);
   }
 
   async saveDocument(document: DocumentEntity) {

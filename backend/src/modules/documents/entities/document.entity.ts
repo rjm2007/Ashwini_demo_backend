@@ -81,6 +81,30 @@ export class DocumentEntity {
   @Column({ name: "archived_from", type: "text", nullable: true })
   archivedFrom?: string | null;
 
+  /** "regular" (shared once certified) or "extended" (always private). Migration 014. */
+  @Column({ name: "warranty_kind", type: "text", default: "regular" })
+  warrantyKind!: string;
+
+  /** "truck" or "trailer", as the uploader chose. */
+  @Column({ name: "asset_type", type: "text", nullable: true })
+  assetType?: string | null;
+
+  /** VIN / serial the uploader typed (Extended warranties). */
+  @Column({ name: "owner_vin", type: "varchar", length: 64, nullable: true })
+  ownerVin?: string | null;
+
+  /** Purchase date the uploader typed (Extended warranties). */
+  @Column({ name: "owner_purchase_date", type: "date", nullable: true })
+  ownerPurchaseDate?: string | null;
+
+  /** The uploader's saved vehicle this warranty belongs to, if any. */
+  @Column({ name: "vehicle_id", type: "uuid", nullable: true })
+  vehicleId?: string | null;
+
+  /** TRUE once the uploader answered "is this Extended?" or chose the kind knowingly. */
+  @Column({ name: "kind_confirmed", type: "boolean", default: false })
+  kindConfirmed!: boolean;
+
   @CreateDateColumn({ name: "uploaded_at" })
   uploadedAt!: Date;
 

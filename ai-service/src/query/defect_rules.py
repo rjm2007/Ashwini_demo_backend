@@ -50,7 +50,7 @@ def _ordered_text_from_payloads(payloads: list[dict]) -> str:
 
 
 def load_document_text(document_id: str | None) -> str:
-    """All indexed text of one certified document (cached briefly)."""
+    """All indexed text of one live (not rejected/archived) document (cached briefly)."""
     if not document_id:
         return ""
     now = time.time()
@@ -60,12 +60,12 @@ def load_document_text(document_id: str | None) -> str:
             return hit[1]
     text = ""
     try:
-        from qdrant_client.models import FieldCondition, Filter, MatchValue
-        from ..services.qdrant_service import QdrantService
+        from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue
+        from ..services.qdrant_service import USABLE_REPOSITORIES, QdrantService
 
         q = QdrantService()
         flt = Filter(must=[
-            FieldCondition(key="repository", match=MatchValue(value="certified")),
+            FieldCondition(key="repository", match=MatchAny(any=list(USABLE_REPOSITORIES))),
             FieldCondition(key="documentId", match=MatchValue(value=document_id)),
         ])
         payloads: list[dict] = []
@@ -384,12 +384,12 @@ def quote_page(quote: str, document_id: str | None) -> int | None:
     if not quote or not document_id:
         return None
     try:
-        from qdrant_client.models import FieldCondition, Filter, MatchValue
-        from ..services.qdrant_service import QdrantService
+        from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue
+        from ..services.qdrant_service import USABLE_REPOSITORIES, QdrantService
 
         q = QdrantService()
         flt = Filter(must=[
-            FieldCondition(key="repository", match=MatchValue(value="certified")),
+            FieldCondition(key="repository", match=MatchAny(any=list(USABLE_REPOSITORIES))),
             FieldCondition(key="documentId", match=MatchValue(value=document_id)),
         ])
         points, _ = q.client.scroll(collection_name=q.collection, scroll_filter=flt, limit=500,

@@ -15,6 +15,7 @@ import { CostModule } from "./modules/cost/cost.module";
 import { DefectsModule } from "./modules/defects/defects.module";
 import { AppSettingsModule } from "./modules/app-settings/app-settings.module";
 import { AnalyticsModule } from "./modules/analytics/analytics.module";
+import { VehiclesModule } from "./modules/vehicles/vehicles.module";
 
 @Module({
   imports: [
@@ -29,7 +30,8 @@ import { AnalyticsModule } from "./modules/analytics/analytics.module";
     CostModule,
     DefectsModule,
     AppSettingsModule,
-    AnalyticsModule
+    AnalyticsModule,
+    VehiclesModule
   ],
   providers: [
     // Applied to EVERY route. Routes are authenticated by default and must

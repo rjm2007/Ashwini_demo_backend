@@ -4,14 +4,14 @@ Owns document processing and RAG answering. It writes to Postgres directly (docu
 
 ## Entry points (`src/api/routes.py`)
 - `POST /internal/parse/{id}` → `workers/pipeline_orchestrator.run_act1_parse` (background task)
-- `POST /internal/process/{id}` → `run_act2_process` (after certification)
+- `POST /internal/process/{id}` → `run_act2_process` (Act 1 also runs it itself when done, `AUTO_INDEX_AFTER_PARSE`, default on)
 - `POST /query/answer` → `query/query_orchestrator.answer_question`
 - `POST /defect/answer` → `query/defect_workflow.answer_defect_thread`
 - `POST /internal/set-repository/{id}`, plus `/cost/*`, `/voice/*`, `/call/*`
 - `POST /internal/inspect-pdf` (multipart `file`) → `{ok, pages, encrypted, reason}`; the backend calls it before storing an upload. Act 1 repeats the same check (`services/pdf_inspect.py`, `MAX_PDF_PAGES`, default 100).
 - `POST /internal/sync-vehicle-payload/{id}` → copies make/model/year/VIN/warranty type from Postgres onto the document's Qdrant points (`{updated: n}`).
 
-Act 1 and Act 2 start with a compare-and-set in Postgres (Act 1: pending_review upload; Act 2: certified and not already running), so a duplicate trigger is a no-op. `workers/startup_sweeper.py` re-queues documents a restart left in uploaded/parsing (Act 1) or schema_extraction/embedding (certified, Act 2), once per restart (`pipeline_events.step_key = startup_requeue`; after 3 tries the doc is marked failed). Act 2 marks a document `failed` when nothing was indexed, and labels Qdrant points with the repository Postgres has at upsert time.
+Act 1 and Act 2 start with a compare-and-set in Postgres (Act 1: pending_review upload; Act 2: live (pending_review, reviewer_approved or certified) and not already running), so a duplicate trigger is a no-op. `workers/startup_sweeper.py` re-queues documents a restart left in uploaded/parsing (Act 1) or schema_extraction/embedding (live, Act 2), plus uploads read before 2026-12-22 that were never indexed (pending_review + awaiting_certification, Act 2), once per restart (`pipeline_events.step_key = startup_requeue`; after 3 tries the doc is marked failed). Act 2 marks a document `failed` when nothing was indexed, and labels Qdrant points with the repository Postgres has at upsert time.
 
 These endpoints have no auth. Keep port 8000 private, on the Docker network only.
 

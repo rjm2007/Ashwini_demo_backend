@@ -23,7 +23,8 @@ def resolve_documents_by_make_model_year(
             row = session.execute(
                 text(
                     "SELECT id, make, model, year, master_schema_json, document_type "
-                    "FROM documents WHERE id = :id AND current_repository = 'certified'"
+                    "FROM documents WHERE id = :id "
+                    "AND current_repository::text IN ('pending_review', 'reviewer_approved', 'certified')"
                 ),
                 {"id": document_id},
             ).first()

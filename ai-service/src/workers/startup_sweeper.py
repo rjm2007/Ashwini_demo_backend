@@ -34,7 +34,7 @@ def _find_stuck() -> list[tuple[str, int, str, int]]:
         rows = session.execute(
             text("""
                 SELECT d.id::text,
-                       CASE WHEN d.current_repository = 'certified' THEN 2 ELSE 1 END AS act,
+                       CASE WHEN d.processing_status::text = ANY(:act1) THEN 1 ELSE 2 END AS act,
                        d.processing_status::text,
                        (SELECT COUNT(*) FROM pipeline_events p
                          WHERE p.document_id = d.id AND p.step_key = 'startup_requeue') AS tries
@@ -44,8 +44,12 @@ def _find_stuck() -> list[tuple[str, int, str, int]]:
                   AND (
                         (d.current_repository = 'pending_review'
                          AND d.processing_status::text = ANY(:act1))
-                     OR (d.current_repository = 'certified'
+                     OR (d.current_repository::text IN ('pending_review', 'reviewer_approved', 'certified')
                          AND d.processing_status::text = ANY(:act2))
+                     -- Read before 2026-12-22 but never indexed (indexing used to wait for
+                     -- certification): index now so the uploader can use it.
+                     OR (d.current_repository::text IN ('pending_review', 'reviewer_approved')
+                         AND d.processing_status::text = 'awaiting_certification')
                   )
                 ORDER BY d.updated_at
             """),

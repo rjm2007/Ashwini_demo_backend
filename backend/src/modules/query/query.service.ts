@@ -106,6 +106,9 @@ export class QueryService {
     if (doc.current_repository === "archived") {
       throw new BadRequestException("This warranty has been removed by the review team, so it can't be searched.");
     }
+    if (doc.current_repository === "rejected") {
+      throw new BadRequestException("Our team rejected this warranty, so it can't be searched.");
+    }
     const previousUserMessageCount = await this.messageRepository.count({
       where: { sessionId, role: QueryMessageRole.USER }
     });

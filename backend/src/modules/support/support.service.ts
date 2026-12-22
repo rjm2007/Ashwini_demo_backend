@@ -15,12 +15,14 @@ export class SupportService {
     const userId = user?.userId;
     const staff = user?.role === "admin" || user?.role === "reviewer";
     if (dto.documentId) {
-      // Staff: any document. Drivers: their own uploads or a warranty used in one of their defects.
+      // Staff: any document. Drivers: their own uploads, a library warranty (certified Regular),
+      // or a warranty used in one of their defects.
       const rows = await this.ticketRepo.query(
         `SELECT 1 FROM documents d
           WHERE d.id = $1
             AND ($3::boolean
                  OR d.uploaded_by = $2
+                 OR (d.current_repository = 'certified' AND d.warranty_kind = 'regular')
                  OR EXISTS (SELECT 1 FROM defects f WHERE f.document_id = d.id AND f.created_by = $2))`,
         [dto.documentId, userId ?? null, staff]
       );
@@ -44,5 +46,63 @@ export class SupportService {
     });
     await this.ticketRepo.save(ticket);
     return { ticketId: ticket.id, status: "open" };
+  }
+
+  async listTickets(query: { status?: string; page?: number; limit?: number }) {
+    const page = query.page || 1;
+    const limit = query.limit || 20;
+    const params: unknown[] = [];
+    let where = "TRUE";
+    if (query.status) {
+      params.push(query.status);
+      where = `t.status = $1`;
+    }
+    const [{ total }] = await this.ticketRepo.query(
+      `SELECT COUNT(*)::int AS total FROM support_tickets t WHERE ${where}`,
+      params
+    );
+    params.push(limit, (page - 1) * limit);
+    const rows: Array<Record<string, any>> = await this.ticketRepo.query(
+      `SELECT t.id, t.status, t.note, t.question, t.created_at, t.document_id, t.session_id,
+              u.name AS raised_by_name, u.email AS raised_by_email,
+              d.original_filename, d.make, d.model, d.year, d.warranty_kind,
+              d.current_repository::text AS repository
+         FROM support_tickets t
+         LEFT JOIN users u ON u.id = t.raised_by
+         LEFT JOIN documents d ON d.id = t.document_id
+        WHERE ${where}
+        ORDER BY (t.status = 'open') DESC, t.created_at DESC
+        LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
+    );
+    const data = rows.map((r) => ({
+      ticketId: r.id,
+      status: r.status,
+      note: r.note ?? null,
+      question: r.question ?? null,
+      createdAt: r.created_at,
+      raisedBy: { name: r.raised_by_name ?? null, email: r.raised_by_email ?? null },
+      sessionId: r.session_id ?? null,
+      document: r.document_id
+        ? {
+            documentId: r.document_id,
+            filename: r.original_filename ?? null,
+            make: r.make ?? null,
+            model: r.model ?? null,
+            year: r.year === null || r.year === undefined ? null : Number(r.year),
+            warrantyKind: r.warranty_kind ?? null,
+            repository: r.repository ?? null
+          }
+        : null
+    }));
+    return { data, total, page, limit };
+  }
+
+  async updateStatus(id: string, status: string) {
+    const ticket = await this.ticketRepo.findOne({ where: { id } });
+    if (!ticket) throw new NotFoundException("Ticket not found");
+    ticket.status = status;
+    await this.ticketRepo.save(ticket);
+    return { ticketId: ticket.id, status: ticket.status };
   }
 }

@@ -8,6 +8,7 @@ import { DefectEntity } from "../modules/defects/entities/defect.entity";
 import { DefectMessageEntity } from "../modules/defects/entities/defect-message.entity";
 import { SupportTicketEntity } from "../modules/support/entities/support-ticket.entity";
 import { AppSettingEntity } from "../modules/app-settings/entities/app-setting.entity";
+import { VehicleEntity } from "../modules/vehicles/entities/vehicle.entity";
 
 export function buildDatabaseConfig(): TypeOrmModuleOptions {
   // This function builds TypeORM configuration from env variables.
@@ -23,7 +24,8 @@ export function buildDatabaseConfig(): TypeOrmModuleOptions {
       DefectEntity,
       DefectMessageEntity,
       SupportTicketEntity,
-      AppSettingEntity
+      AppSettingEntity,
+      VehicleEntity
     ],
     synchronize: false
   };

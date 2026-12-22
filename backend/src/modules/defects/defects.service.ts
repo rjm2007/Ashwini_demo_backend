@@ -16,6 +16,29 @@ import { AI_TIMEOUT, AI_TIMEOUT_MESSAGE, aiFetch, isTimeoutError } from "../../c
 import { normalizeMake, normalizeModel } from "../../common/vehicle-key";
 import { UserRole } from "../../common/enums/user-role.enum";
 import { v4 as uuidv4 } from "uuid";
+import { LIVE_REPOSITORIES } from "../../common/warranty-kind";
+import { VehiclesService } from "../vehicles/vehicles.service";
+import { VehicleEntity } from "../vehicles/entities/vehicle.entity";
+
+/** Best answer wins when a vehicle's Extended and Regular warranties are both checked. */
+const DECISION_RANK: Record<string, number> = { COVERED: 3, POSSIBLY_COVERED: 2, NOT_COVERED: 0 };
+const rankOf = (d?: string | null) => (d && d in DECISION_RANK ? DECISION_RANK[d] : 1);
+
+/** The deciding clause of one AI answer, trimmed to what a result screen shows. */
+function topClause(answer: any) {
+  const c = Array.isArray(answer?.clause_results) ? answer.clause_results[0] : null;
+  if (!c) return null;
+  const elig = c.asset_eligibility || {};
+  return {
+    heading: c.warranty_heading ?? null,
+    decision: c.decision ?? null,
+    quote: c.quote ?? null,
+    page: c.page_number ?? null,
+    explanation: c.explanation ?? null,
+    coverageEndsOn: elig.warranty_expiration_date ?? null,
+    mileageLimit: elig.warranty_mileage_limit ?? null
+  };
+}
 
 /** Who is asking. Drivers (role "user") get vehicle-level data only. */
 export type DefectViewer = { userId?: string; role?: string };
@@ -26,14 +49,14 @@ const HISTORY_LIMIT = 12;
 
 export type AvailabilityStatus = "available" | "processing" | "pending_review" | "not_found";
 
+// Same wording as the vehicle page (REGULAR_MESSAGES in vehicles.service.ts): a driver's own
+// upload is usable right away, review never blocks them.
 const AVAILABILITY_MESSAGES: Record<AvailabilityStatus, string> = {
   available: "We have a warranty for this vehicle. You can create a defect now.",
-  processing:
-    "Your warranty has been approved and is still being processed. Try again in a few minutes.",
+  processing: "The warranty for this vehicle is still being read. Try again in a few minutes.",
   pending_review:
-    "A warranty for this vehicle has been uploaded and is waiting for our team to review it. You can create a defect once it is approved.",
-  not_found:
-    "We don't have a warranty for this vehicle yet. Upload your warranty document and our team will review it."
+    "A warranty for this vehicle was uploaded and is waiting for our team's review. Upload your own copy to use it right away.",
+  not_found: "We don't have the maker's warranty for this vehicle yet. Upload it and you can use it right away."
 };
 
 @Injectable()
@@ -46,8 +69,42 @@ export class DefectsService {
     @InjectRepository(DefectMessageEntity)
     private readonly messagesRepo: Repository<DefectMessageEntity>,
     @InjectRepository(DocumentEntity)
-    private readonly documentsRepo: Repository<DocumentEntity>
+    private readonly documentsRepo: Repository<DocumentEntity>,
+    private readonly vehiclesService: VehiclesService
   ) {}
+
+  /**
+   * May this person check a defect against this document? Staff: any live document.
+   * Drivers: a shared library warranty (certified Regular), or their OWN live upload,
+   * reviewed or not. Someone else's Extended or unreviewed warranty: 404.
+   */
+  private async loadUsableDocument(documentId: string, viewer?: DefectViewer): Promise<DocumentEntity> {
+    const document = await this.documentsRepo.findOne({
+      where: { id: documentId },
+      select: ["id", "make", "model", "year", "warrantyType", "warrantyKind", "currentRepository", "processingStatus",
+               "uploadedBy", "ownerPurchaseDate"]
+    });
+    if (!document) throw new NotFoundException("Document not found");
+    const own = !!viewer?.userId && document.uploadedBy === viewer.userId;
+    const shared = document.currentRepository === DocumentRepository.CERTIFIED && (document.warrantyKind || "regular") === "regular";
+    if (!isStaff(viewer) && !own && !shared) throw new NotFoundException("Document not found");
+    if (!(LIVE_REPOSITORIES as readonly string[]).includes(document.currentRepository)) {
+      throw new BadRequestException(
+        document.currentRepository === DocumentRepository.REJECTED
+          ? "Our team rejected this warranty, so it can't be used for defects."
+          : "This warranty was removed, so it can't be used for defects."
+      );
+    }
+    if (document.processingStatus === ProcessingStatus.FAILED) {
+      throw new BadRequestException(
+        "We could not read this warranty, so it can't be used for defects. Please upload a clear PDF or contact support."
+      );
+    }
+    if (document.processingStatus !== ProcessingStatus.PROCESSING_COMPLETE) {
+      throw new BadRequestException("This warranty is still being read. Try again in a few minutes.");
+    }
+    return document;
+  }
 
   /** Same normalizer as the duplicate rule (common/vehicle-key.ts). */
   private normalizeMakeForGrouping(make?: string | null): string {
@@ -64,8 +121,11 @@ export class DefectsService {
    *  columns are read (the VIN/chassis is pulled out of the JSON in SQL). */
   async listEligibleDocuments(viewer?: DefectViewer) {
     const staff = isStaff(viewer);
+    // Shared library warranties (certified Regular) + the caller's own indexed uploads
+    // (usable before review). Staff also see every certified warranty.
     const rows: Array<Record<string, any>> = await this.documentsRepo.query(
-      `SELECT id, original_filename, make, model, year, warranty_type,
+      `SELECT id, original_filename, make, model, year, warranty_type, warranty_kind, asset_type,
+              current_repository::text AS repository, uploaded_by,
               COALESCE(
                 NULLIF(metadata_json->>'vin', ''),
                 NULLIF(master_schema_json->'vehicle'->'vin'->>'value', ''),
@@ -73,12 +133,15 @@ export class DefectsService {
                 NULLIF(master_schema_json->'vehicle'->'chassis_id'->>'value', '')
               ) AS identifier
          FROM documents
-        WHERE current_repository = $1
-          AND processing_status = $2
+        WHERE processing_status = $2
           AND COALESCE(make, '') <> ''
           AND COALESCE(model, '') <> ''
+          AND (
+                (current_repository = $1 AND (warranty_kind = 'regular' OR $4::boolean))
+             OR (uploaded_by = $3 AND current_repository::text = ANY($5))
+          )
         ORDER BY uploaded_at DESC`,
-      [DocumentRepository.CERTIFIED, ProcessingStatus.PROCESSING_COMPLETE]
+      [DocumentRepository.CERTIFIED, ProcessingStatus.PROCESSING_COMPLETE, viewer?.userId ?? null, staff, [...LIVE_REPOSITORIES]]
     );
 
     const groups = new Map<
@@ -90,6 +153,10 @@ export class DefectsService {
         vehicles: Array<{
           documentId: string;
           warrantyType: string;
+          warrantyKind: string;
+          assetType: string | null;
+          yours: boolean;
+          reviewed: boolean;
           originalFilename?: string;
           vinSuffix?: string | null;
         }>;
@@ -106,15 +173,23 @@ export class DefectsService {
       }
       // Drivers get the vehicle and the id needed to file a defect, never the
       // uploader's file name or a VIN / chassis fragment.
+      const yours = !!viewer?.userId && d.uploaded_by === viewer.userId;
+      const common = {
+        documentId: d.id,
+        warrantyType: d.warranty_type || "standard",
+        warrantyKind: d.warranty_kind || "regular",
+        assetType: d.asset_type ?? null,
+        yours,
+        reviewed: d.repository === DocumentRepository.CERTIFIED
+      };
       groups.get(key)!.vehicles.push(
-        staff
+        staff || yours
           ? {
-              documentId: d.id,
+              ...common,
               originalFilename: d.original_filename,
-              warrantyType: d.warranty_type || "standard",
               vinSuffix: d.identifier ? String(d.identifier).slice(-6) : null
             }
-          : { documentId: d.id, warrantyType: d.warranty_type || "standard" }
+          : common
       );
     }
 
@@ -149,8 +224,10 @@ export class DefectsService {
          FROM documents
         WHERE current_repository IN ($1, $2)
           AND LOWER(make) LIKE $3
+          -- Someone else's Extended warranty is private: it never counts.
+          AND (warranty_kind = 'regular' OR uploaded_by = $4)
         ORDER BY uploaded_at DESC`,
-      [DocumentRepository.CERTIFIED, DocumentRepository.PENDING_REVIEW, `%${firstWord}%`]
+      [DocumentRepository.CERTIFIED, DocumentRepository.PENDING_REVIEW, `%${firstWord}%`, userId ?? null]
     );
 
     const modelMatches = (docModel: string | null) => {
@@ -198,10 +275,21 @@ export class DefectsService {
       (m) => m.repository === DocumentRepository.PENDING_REVIEW && (m.year === null || yearOk(m.year))
     );
 
+    // The driver's own upload is usable before review once it has been read.
+    const ownReady = matches.filter(
+      (m) =>
+        !!userId && m.uploadedBy === userId && m.repository === DocumentRepository.PENDING_REVIEW &&
+        m.processingStatus === ProcessingStatus.PROCESSING_COMPLETE && (m.year === null || yearOk(m.year))
+    );
+
     let status: AvailabilityStatus;
     let docs: Match[];
     let message: string | undefined;
-    if (available.length > 0) {
+    if (available.length === 0 && ownReady.length > 0) {
+      status = "available";
+      docs = ownReady;
+      message = "Your uploaded warranty is ready to use. You can create a defect now; our team is also reviewing it.";
+    } else if (available.length > 0) {
       status = "available";
       docs = available;
     } else if (processing.length > 0) {
@@ -219,12 +307,13 @@ export class DefectsService {
       status = "not_found";
       docs = [];
       // The driver's own upload may still be being read (make not extracted yet),
-      // so it cannot match by make. Do not tell them to upload it again.
+      // so it cannot match by make. Do not tell them to upload it again. Only files that are
+      // really still being read count: a finished file without a make will never match.
       if (userId) {
         const unread: Array<Record<string, any>> = await this.documentsRepo.query(
           `SELECT id, original_filename FROM documents
             WHERE uploaded_by = $1 AND current_repository = $2 AND make IS NULL
-              AND processing_status::text <> 'failed'
+              AND processing_status::text NOT IN ('failed', 'processing_complete')
               AND uploaded_at > NOW() - INTERVAL '30 days'
             ORDER BY uploaded_at DESC LIMIT 5`,
           [userId, DocumentRepository.PENDING_REVIEW]
@@ -232,7 +321,7 @@ export class DefectsService {
         if (unread.length > 0) {
           status = "pending_review";
           message =
-            "Your recent upload is still being read or waiting for review, so we can't match it to a vehicle yet. You don't need to upload it again.";
+            "Your recent upload is still being read, so we can't match it to a vehicle yet. You don't need to upload it again.";
           docs = unread.map((r) => ({
             documentId: r.id, filename: r.original_filename, make: null, model: null, year: null,
             warrantyType: null, uploadedBy: userId,
@@ -260,7 +349,8 @@ export class DefectsService {
         }
         // Pending: the driver's own upload keeps its id; someone else's is a status only.
         return own
-          ? { documentId: d.documentId, filename: d.filename, ...vehicle, status: "waiting for review" }
+          ? { documentId: d.documentId, filename: d.filename, ...vehicle, status: "waiting for review",
+              usable: d.processingStatus === ProcessingStatus.PROCESSING_COMPLETE }
           : { ...vehicle, status: "waiting for review" };
       })
     };
@@ -334,57 +424,112 @@ export class DefectsService {
     }
   }
 
-  /** Creates the defect AND immediately produces the first verdict — no second round-trip needed. */
-  async create(createDto: CreateDefectDto, userId: string) {
-    const document = await this.documentsRepo.findOne({
-      where: { id: createDto.documentId },
-      select: ["id", "make", "model", "year", "warrantyType", "currentRepository", "processingStatus"]
-    });
-    if (!document) {
-      throw new NotFoundException("Document not found");
-    }
-    if (document.currentRepository !== DocumentRepository.CERTIFIED) {
-      throw new BadRequestException("Document must be certified before reporting a defect against it");
-    }
-    if (document.processingStatus === ProcessingStatus.FAILED) {
-      throw new BadRequestException(
-        "This warranty was approved but could not be processed, so it can't be used for defects yet. Please contact support."
-      );
-    }
-    if (document.processingStatus !== ProcessingStatus.PROCESSING_COMPLETE) {
-      throw new BadRequestException("This warranty is still being processed. Try again in a few minutes.");
+  /**
+   * Creates the defect AND immediately produces the first verdict.
+   * With vehicleId: the driver's own Extended warranties for that vehicle are checked
+   * first, then the Regular one (shared or their own upload); the best answer wins
+   * (COVERED > POSSIBLY_COVERED > NOT_COVERED), and every warranty checked is listed.
+   * With documentId: that one warranty, if the caller may use it.
+   */
+  async create(createDto: CreateDefectDto, userId: string, viewer?: DefectViewer) {
+    const who: DefectViewer = viewer ?? { userId };
+    if (!createDto.vehicleId && !createDto.documentId) {
+      throw new BadRequestException("Choose a vehicle or a warranty.");
     }
 
-    const context = {
-      eligibility: {
-        purchase_date: createDto.purchaseDate,
-        current_mileage: createDto.currentMileage
+    let vehicle: VehicleEntity | null = null;
+    let targets: Array<{ document: DocumentEntity; kind: string; purchaseDate?: string | null }> = [];
+    if (createDto.vehicleId) {
+      vehicle = await this.vehiclesService.getOwned(createDto.vehicleId, userId);
+      if (createDto.documentId) {
+        // A specific warranty for this vehicle.
+        const document = await this.loadUsableDocument(createDto.documentId, who);
+        targets = [{ document, kind: document.warrantyKind || "regular" }];
+      } else {
+        const found = await this.vehiclesService.warrantiesFor(vehicle, userId);
+        const ids = [
+          ...found.extended.filter((w) => w.usable).map((w) => w.documentId),
+          ...(found.regular?.usable ? [found.regular.documentId] : [])
+        ];
+        if (ids.length === 0) {
+          const extendedWaiting = found.extended.some((w) => !w.usable && w.processingStatus !== "failed");
+          throw new BadRequestException({
+            statusCode: 400,
+            code: "no_usable_warranty",
+            regularStatus: found.regularStatus,
+            message: extendedWaiting
+              ? "Your warranty for this vehicle is still being read. Try again in a few minutes."
+              : found.message
+          });
+        }
+        for (const id of ids) {
+          const document = await this.loadUsableDocument(id, who);
+          targets.push({ document, kind: document.warrantyKind || "regular" });
+        }
       }
-    };
+    } else {
+      const document = await this.loadUsableDocument(createDto.documentId!, who);
+      targets = [{ document, kind: document.warrantyKind || "regular" }];
+    }
+
+    const purchaseFor = (t: { document: DocumentEntity; kind: string }) =>
+      createDto.purchaseDate ??
+      (t.kind === "extended" ? t.document.ownerPurchaseDate ?? vehicle?.purchaseDate : vehicle?.purchaseDate) ??
+      undefined;
+    const mileage = createDto.currentMileage ?? vehicle?.currentMileage ?? undefined;
 
     // The id is chosen before the AI call so its cost can be tagged with it.
     const defectId = uuidv4();
-    const aiResponse = await this.callAi(createDto.reportedDefect, createDto.documentId, context, [], {
-      defectId,
-      userId
-    });
+    const checked: Array<{ documentId: string; warrantyKind: string; decision: string | null; reviewed: boolean; answer: any }> = [];
+    let best: (typeof checked)[number] | null = null;
+    for (const t of targets) {
+      const context = { eligibility: { purchase_date: purchaseFor(t), current_mileage: mileage } };
+      const answer = await this.callAi(createDto.reportedDefect, t.document.id, context, [], { defectId, userId });
+      const decision = answer.primary_decision || answer.coverageDecision || null;
+      const entry = {
+        documentId: t.document.id,
+        warrantyKind: t.kind,
+        decision,
+        reviewed: t.document.currentRepository === DocumentRepository.CERTIFIED,
+        answer
+      };
+      checked.push(entry);
+      if (!best || rankOf(decision) > rankOf(best.decision)) best = entry;
+      // Covered by the first (Extended) warranty: no need to ask the next one.
+      if (decision === "COVERED") break;
+    }
+    const winner = best!;
+    const aiResponse = winner.answer;
+    const decidingDoc = targets.find((t) => t.document.id === winner.documentId)!.document;
+    // Each checked warranty keeps its own top clause, so the UI can show why a warranty said no.
+    const checkedWarranties = checked.map(({ answer, ...rest }) => ({
+      ...rest,
+      message: answer?.user_message || answer?.answer || null,
+      clause: topClause(answer)
+    }));
+    const decidedBy = winner.warrantyKind === "extended" ? "extended" : "regular";
 
     const defect = this.defectsRepo.create({
       id: defectId,
-      documentId: createDto.documentId,
+      documentId: decidingDoc.id,
+      vehicleId: vehicle?.id ?? null,
       reportedDefect: createDto.reportedDefect,
-      purchaseDate: createDto.purchaseDate,
-      currentMileage: createDto.currentMileage,
+      purchaseDate: (purchaseFor({ document: decidingDoc, kind: winner.warrantyKind }) as any) ?? undefined,
+      currentMileage: mileage,
       createdBy: userId,
-      make: document.make,
-      model: document.model,
-      year: document.year,
-      warrantyType: document.warrantyType,
+      make: decidingDoc.make ?? vehicle?.make,
+      model: decidingDoc.model ?? vehicle?.model,
+      year: decidingDoc.year ?? vehicle?.year ?? undefined,
+      warrantyType: decidingDoc.warrantyType,
       primaryDecision: aiResponse.primary_decision || aiResponse.coverageDecision,
       primaryComponent: aiResponse.clause_results?.[0]?.warranty_heading,
       primaryCoverageId: aiResponse.clause_results?.[0]?.coverage_id,
       overallConfidenceScore: aiResponse.overall_confidence_score ?? aiResponse.confidence,
-      contextJson: aiResponse.context || context
+      contextJson: {
+        ...(aiResponse.context || { eligibility: { purchase_date: purchaseFor({ document: decidingDoc, kind: winner.warrantyKind }), current_mileage: mileage } }),
+        checked_warranties: checkedWarranties,
+        decided_by: decidedBy
+      }
     });
     const saved = await this.defectsRepo.save(defect);
 
@@ -400,12 +545,12 @@ export class DefectsService {
         defectId: saved.id,
         role: DefectMessageRole.ASSISTANT,
         content: aiResponse.user_message || aiResponse.answer || "No answer generated.",
-        evidenceJson: aiResponse,
+        evidenceJson: { ...aiResponse, checked_warranties: checkedWarranties, decided_by: decidedBy },
         confidenceScore: aiResponse.overall_confidence_score ?? aiResponse.confidence
       })
     );
 
-    return { ...saved, messages: [userMessage, assistantMessage] };
+    return { ...saved, checkedWarranties, decidedBy, messages: [userMessage, assistantMessage] };
   }
 
   /** Scoped to the caller — no longer leaks every user's defects. */
@@ -429,15 +574,20 @@ export class DefectsService {
     return { ...defect, messages };
   }
 
-  async addMessage(defectId: string, content: string, userId: string) {
+  async addMessage(defectId: string, content: string, userId: string, viewer?: DefectViewer) {
     const defect = await this.defectsRepo.findOne({ where: { id: defectId, createdBy: userId } });
     if (!defect) {
       throw new NotFoundException(`Defect with id ${defectId} not found`);
     }
     const [doc] = await this.documentsRepo.query(
-      `SELECT current_repository FROM documents WHERE id = $1`, [defect.documentId]
+      `SELECT current_repository::text AS repo, warranty_kind, uploaded_by FROM documents WHERE id = $1`, [defect.documentId]
     );
-    if (doc && doc.current_repository !== DocumentRepository.CERTIFIED) {
+    const stillUsable =
+      !!doc &&
+      (LIVE_REPOSITORIES as readonly string[]).includes(doc.repo) &&
+      (isStaff(viewer) || doc.uploaded_by === userId ||
+        (doc.repo === DocumentRepository.CERTIFIED && (doc.warranty_kind || "regular") === "regular"));
+    if (doc && !stillUsable) {
       throw new BadRequestException(
         "The warranty for this defect has been removed by the review team, so it can't be checked further. Your earlier answers are still shown."
       );
@@ -478,7 +628,11 @@ export class DefectsService {
       })
     );
 
-    defect.contextJson = aiResponse.context || defect.contextJson;
+    // Keep which warranties were checked when the AI returns a fresh context.
+    const prev = (defect.contextJson || {}) as Record<string, unknown>;
+    defect.contextJson = aiResponse.context
+      ? { ...aiResponse.context, checked_warranties: prev.checked_warranties, decided_by: prev.decided_by }
+      : defect.contextJson;
     if (aiResponse.primary_decision) defect.primaryDecision = aiResponse.primary_decision;
     if (aiResponse.clause_results?.[0]) {
       defect.primaryComponent = aiResponse.clause_results[0].warranty_heading;

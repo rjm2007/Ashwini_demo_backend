@@ -78,7 +78,9 @@ def compute_clause_eligibility(row, asset):
 # denial. Tune these if your actual policy is stricter/looser than this default.
 import os as _os
 # Env overrides: DEFECT_MILEAGE_GRACE_RATIO=1.0 / DEFECT_TIME_GRACE_DAYS=0 make any overage a denial.
-MILEAGE_OVERAGE_GRACE_RATIO = float(_os.environ.get("DEFECT_MILEAGE_GRACE_RATIO", "1.10"))  # up to 10% over = borderline
+# Owner decision 2026-12-22: a truck over the mileage limit by ANY amount is NOT_COVERED
+# (was: up to 10% over = borderline). Set DEFECT_MILEAGE_GRACE_RATIO=1.10 to restore the band.
+MILEAGE_OVERAGE_GRACE_RATIO = float(_os.environ.get("DEFECT_MILEAGE_GRACE_RATIO", "1.0"))
 TIME_OVERAGE_GRACE_DAYS = int(_os.environ.get("DEFECT_TIME_GRACE_DAYS", "60"))  # up to ~2 months past = borderline
 
 

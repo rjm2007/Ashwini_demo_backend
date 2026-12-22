@@ -75,7 +75,9 @@ def _claim_act1(document_id: str, resume: bool) -> str | None:
 
 
 def _claim_act2(document_id: str, resume: bool) -> bool:
-    """Compare-and-set start of Act 2: only certified documents, never twice at once."""
+    """Compare-and-set start of Act 2, never twice at once. Runs for any live upload
+    (not rejected or archived): an uploader may use their own warranty before review
+    (client decision 2026-12-22); review only decides whether it is shared."""
     blocked = [] if resume else list(ACT2_RUNNING)
     with SessionLocal() as session:
         row = session.execute(
@@ -83,7 +85,7 @@ def _claim_act2(document_id: str, resume: bool) -> bool:
                 UPDATE documents
                 SET processing_status = 'schema_extraction', error_message = NULL, updated_at = NOW()
                 WHERE id = :id
-                  AND current_repository = 'certified'
+                  AND current_repository::text IN ('pending_review', 'reviewer_approved', 'certified')
                   AND NOT (processing_status::text = ANY(:blocked))
                 RETURNING id
             """),
@@ -302,6 +304,13 @@ async def run_act1_parse(document_id: str, s3_path: str | None = None, resume: b
             return
         logger.exception("[%s] ACT 1 FATAL: %s", document_id, exc)
         await _update_status(document_id, "failed", error=str(exc))
+        return
+
+    # Index straight away, so the uploader can use the warranty for their own
+    # defects while it waits for review. Certification only flips the Qdrant
+    # repository label afterwards; it does not index again.
+    if settings.auto_index_after_parse:
+        await run_act2_process(document_id)
 
 
 async def run_act2_process(document_id: str, resume: bool = False) -> None:
@@ -309,7 +318,7 @@ async def run_act2_process(document_id: str, resume: bool = False) -> None:
     from ..services.cost_tracker import start_request, request_cost_summary
     start_request()
     if not _claim_act2(document_id, resume):
-        logger.warning("[%s] ACT 2 SKIP: not certified, or Act 2 already running", document_id)
+        logger.warning("[%s] ACT 2 SKIP: rejected/archived, or Act 2 already running", document_id)
         return
     logger.info("[%s] ACT 2 START", document_id)
     s3 = S3Service()

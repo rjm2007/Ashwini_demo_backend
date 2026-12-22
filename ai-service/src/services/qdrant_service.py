@@ -9,6 +9,7 @@ from qdrant_client.models import (
     Filter,
     Fusion,
     FusionQuery,
+    MatchAny,
     MatchValue,
     Modifier,
     PayloadSchemaType,
@@ -22,6 +23,10 @@ from qdrant_client.models import (
 from ..config import settings
 
 logger = logging.getLogger("qdrant")
+
+# Repositories whose chunks may be read when ONE document is asked for by id
+# (never rejected or archived).
+USABLE_REPOSITORIES = ("pending_review", "reviewer_approved", "certified")
 
 
 class QdrantService:
@@ -180,13 +185,18 @@ class QdrantService:
             logger.info("Upserted %d points for doc %s (hybrid=%s)", len(points), document_id, self.hybrid)
 
     def _build_filter(self, filters: dict | None) -> Filter:
-        conditions = [FieldCondition(key="repository", match=MatchValue(value="certified"))]
         filters = filters or {}
 
-        # When documentId is present, it's the most specific filter — skip everything else
+        # When documentId is present, it's the most specific filter — skip everything else.
+        # A named document may also be a live upload still in review: the backend only
+        # sends its id to its uploader or to staff.
         if filters.get("documentId"):
-            conditions.append(FieldCondition(key="documentId", match=MatchValue(value=filters["documentId"])))
-            return Filter(must=conditions)
+            return Filter(must=[
+                FieldCondition(key="repository", match=MatchAny(any=list(USABLE_REPOSITORIES))),
+                FieldCondition(key="documentId", match=MatchValue(value=filters["documentId"])),
+            ])
+
+        conditions = [FieldCondition(key="repository", match=MatchValue(value="certified"))]
 
         # When VIN or chassisId is present, they're sufficient to identify the document.
         # Skip make/model/year/country/warrantyType to avoid false-zero AND mismatches

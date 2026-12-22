@@ -21,9 +21,9 @@ docker exec -it warranty-backend node dist/cli/set-password.js admin@demo.com ad
 Migrations must stay idempotent: they re-run on every `up`. Internal ports (5432, 6333, 5001, 8000) bind to 127.0.0.1. There are no hard-coded logins; use `set-password` to create or reset users.
 
 ## End-to-end flow
-1. `POST /documents/upload` → S3 `private-session/{id}/original.pdf` → ai-service `/internal/parse/{id}` (Act 1: Docling parse → tree → classify → `awaiting_certification`).
-2. Human review: `/review/*`. Admin approve moves S3 to `certified/{country}/{make}/{model}/{year}/{id}/`, sets Qdrant repository, then calls `/internal/process/{id}` (Act 2: schema extraction → chunks → embeddings → Qdrant → `processing_complete`).
-3. Chat `/query/sessions/:id/messages` → ai-service `/query/answer`. Defects `/defects` → `/defect/answer`. Retrieval only ever sees `repository=certified` chunks.
+1. `POST /documents/upload` (fields: `warrantyKind` regular|extended, `assetType`, `vehicleId`, `make`/`model`/`year`, `vin`, `purchaseDate`) → S3 `private-session/{id}/original.pdf` → ai-service `/internal/parse/{id}`: Act 1 (Docling parse → tree → classify → `awaiting_certification`) then Act 2 straight away (schema extraction → chunks → embeddings → Qdrant → `processing_complete`). The uploader can use it from then on.
+2. Human review: `/review/*`. Admin certify moves S3 to `certified/{country}/{make}/{model}/{year}/{id}/` and relabels the Qdrant repository; it only triggers Act 2 if the document was never indexed.
+3. Chat `/query/sessions/:id/messages` → ai-service `/query/answer`. Defects `/defects` → `/defect/answer` (once per warranty checked). Retrieval by `documentId` reads any live repository (pending_review, reviewer_approved, certified): the backend decides who may name which document. Retrieval without a document id only sees `repository=certified`.
 
 ## Do not
 - Set `SQS_QUEUE_URL` locally (see the workspace CLAUDE.md).

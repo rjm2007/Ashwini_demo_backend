@@ -231,7 +231,8 @@ def _load_schema_facts(document_ids: list[str]) -> list[dict]:
             row = session.execute(
                 text(
                     "SELECT make, model, year, metadata_json, master_schema_json, document_type "
-                    "FROM documents WHERE id = :id"
+                    "FROM documents WHERE id = :id "
+                    "AND current_repository::text IN ('pending_review', 'certified')"
                 ),
                 {"id": document_id},
             ).first()

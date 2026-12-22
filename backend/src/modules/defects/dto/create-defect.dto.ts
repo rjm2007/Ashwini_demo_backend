@@ -1,9 +1,16 @@
 import { IsDateString, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min, MinLength } from "class-validator";
 import { IsNotFutureDate } from "../../../common/validators/not-future-date";
 
+/** Either vehicleId (a saved vehicle: its Extended warranty is checked first, then the
+ *  Regular one) or documentId (one chosen warranty). */
 export class CreateDefectDto {
+  @IsOptional()
   @IsUUID()
-  documentId!: string;
+  documentId?: string;
+
+  @IsOptional()
+  @IsUUID()
+  vehicleId?: string;
 
   @IsString()
   @MinLength(3)
