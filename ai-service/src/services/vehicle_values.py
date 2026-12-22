@@ -68,3 +68,93 @@ def year_has_vehicle_evidence(year: object, text: str, make: str | None = None, 
         if _YEAR_CUE_RE.search(hay[max(0, m.start() - 25):m.start()]):
             return True
     return False
+
+
+# ── Model-year ranges (2026-12-22) ───────────────────────────────────────────
+# One maker's warranty often covers several model years: "2019-2023 Model Year",
+# "Model years 2019 through 2023", "applies to MY 2019 - 2023 trucks". Only a range
+# tied to a model-year cue counts; a bare "2019-2023" may be a coverage period.
+_Y = r"(19[5-9]\d|20\d{2})"
+_SEP = r"\s*(?:-|–|—|to|through|thru)\s*"
+_RANGE_RES = (
+    _re.compile(rf"(?:model[\s-]*years?|\bm\.?y\.?\b)\s*[:(]?\s*{_Y}{_SEP}{_Y}(?!\d)", _re.I),
+    _re.compile(rf"(?<!\d){_Y}{_SEP}{_Y}\s*(?:model[\s-]*years?|\bm\.?y\.?\b|models?\b)", _re.I),
+)
+MAX_YEAR_SPAN = 30
+
+
+def find_model_year_range(text: str, schema_range: tuple[object, object] | None = None) -> tuple[int, int] | None:
+    """(first, last) model year when the text names exactly one model-year range, else None.
+
+    schema_range: the extractor's applicability.model_years (from, to); used only when the
+    same "from - to" range is written in the text."""
+    if not text:
+        return None
+    found: set[tuple[int, int]] = set()
+    for rx in _RANGE_RES:
+        for m in rx.finditer(text):
+            a, b = int(m.group(1)), int(m.group(2))
+            if a < b <= a + MAX_YEAR_SPAN:
+                found.add((a, b))
+    if not found and schema_range:
+        a, b = clean_vehicle_year(schema_range[0]), clean_vehicle_year(schema_range[1])
+        if a and b and a < b <= a + MAX_YEAR_SPAN and _re.search(rf"(?<!\d){a}{_SEP}{b}(?!\d)", text):
+            found.add((a, b))
+    return next(iter(found)) if len(found) == 1 else None
+
+
+# ── Plan purchase date of an Extended warranty (2026-12-23) ─────────────────
+# "Plan Purchase Date: September 12, 2022", "the Plan Purchase Date of 2025-01-15",
+# "Contract purchase date 01/15/2025", "Date of purchase: 15 January 2025".
+_MONTHS = {m: i for i, m in enumerate(
+    ["january", "february", "march", "april", "may", "june", "july", "august", "september",
+     "october", "november", "december"], 1)}
+_MONTHS.update({k[:3]: v for k, v in list(_MONTHS.items())})
+_MON = r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+_DATE_RES = (
+    (_re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})"), "ymd"),
+    (_re.compile(rf"{_MON}\.?\s+(\d{{1,2}}),?\s+(\d{{4}})", _re.I), "mdy_name"),
+    (_re.compile(rf"(\d{{1,2}})\s+{_MON}\.?,?\s+(\d{{4}})", _re.I), "dmy_name"),
+    (_re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})"), "mdy"),
+)
+_PLAN_LABEL_RE = _re.compile(
+    r"(?:(?:plan|contract|agreement|service\s+contract|coverage)\s+(?:purchase|sale|effective|start)\s+date"
+    r"|date\s+of\s+(?:purchase|sale)|(?:plan|contract|agreement)\s+date)"
+    r"[\s:|\-–]*(?:(?:is|of|was)\s+)?",
+    _re.I,
+)
+
+
+def _parse_date_at(text: str):
+    from datetime import date
+    for rx, kind in _DATE_RES:
+        m = rx.match(text)
+        if not m:
+            continue
+        try:
+            if kind == "ymd":
+                y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            elif kind == "mdy_name":
+                mo, d, y = _MONTHS[m.group(1).lower()[:3]], int(m.group(2)), int(m.group(3))
+            elif kind == "dmy_name":
+                d, mo, y = int(m.group(1)), _MONTHS[m.group(2).lower()[:3]], int(m.group(3))
+            else:
+                mo, d, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            return date(y, mo, d)
+        except (ValueError, KeyError):
+            return None
+    return None
+
+
+def find_plan_purchase_date(text: str):
+    """The plan/contract purchase date written in an Extended warranty, as 'YYYY-MM-DD', else None.
+    Only a date right after a purchase-date label counts; future or pre-1990 dates are ignored."""
+    from datetime import date
+    if not text:
+        return None
+    found = set()
+    for m in _PLAN_LABEL_RE.finditer(text):
+        d = _parse_date_at(text[m.end():m.end() + 30])
+        if d and date(1990, 1, 1) <= d <= date.today():
+            found.add(d)
+    return min(found).isoformat() if len(found) == 1 else None

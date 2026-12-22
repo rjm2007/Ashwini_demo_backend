@@ -1,3 +1,4 @@
+import { checkYearRange, lastYear, overlapsYearsSql, toYear, yearLabel } from "../../common/model-years";
 import {
   BadRequestException,
   ConflictException,
@@ -8,10 +9,11 @@ import {
   NotFoundException
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
+import { REVIEW_CHECKLIST_KEYS } from "./dto/reviewer-approve.dto";
 import { DataSource, EntityManager, In, Repository } from "typeorm";
 import { UserRole } from "../../common/enums/user-role.enum";
 import { normalizeMake, normalizeModel, vehicleKey } from "../../common/vehicle-key";
-import { DETECTED_VIN_SQL } from "../../common/warranty-kind";
+import { DETECTED_VIN_SQL, LOOKS_EXTENDED_SQL } from "../../common/warranty-kind";
 import { DocumentsService } from "../documents/documents.service";
 import { DocumentEntity } from "../documents/entities/document.entity";
 import { DocumentRepository, ProcessingStatus } from "../documents/entities/document-status.enum";
@@ -44,6 +46,7 @@ interface VehicleCandidate {
   make: string | null;
   model: string | null;
   year: number | null;
+  yearTo?: number | null;
 }
 
 /** Thrown inside a transaction so the duplicate is recorded AFTER the rollback. */
@@ -84,19 +87,29 @@ export class ReviewService {
       ProcessingStatus.PROCESSING_COMPLETE
     ];
     const documents = await this.documentsRepository.find({
+      // Only Regular warranties are reviewed; Extended ones are private to their owner.
       where: reviewable.map((processingStatus) => ({
         processingStatus,
-        currentRepository: DocumentRepository.PENDING_REVIEW
+        currentRepository: DocumentRepository.PENDING_REVIEW,
+        warrantyKind: "regular"
       })),
       order: { uploadedAt: "DESC" }
     });
-    const vinRows: Array<{ id: string; vin: string | null }> = documents.length
+    const vinRows: Array<{ id: string; vin: string | null; looks_extended: boolean }> = documents.length
       ? await this.dataSource.query(
-          `SELECT d.id, ${DETECTED_VIN_SQL} AS vin FROM documents d WHERE d.id = ANY($1::uuid[])`,
+          `SELECT d.id, ${DETECTED_VIN_SQL} AS vin, ${LOOKS_EXTENDED_SQL} AS looks_extended
+             FROM documents d WHERE d.id = ANY($1::uuid[])`,
           [documents.map((d) => d.id)]
         )
       : [];
     const detectedVin = new Map(vinRows.map((r) => [r.id, r.vin]));
+    const looksExtended = new Map(vinRows.map((r) => [r.id, !!r.looks_extended]));
+    // Show (and let staff search) the uploader by name, not by account id.
+    const uploaderIds = [...new Set(documents.map((d) => d.uploadedBy).filter(Boolean))];
+    const nameRows: Array<{ id: string; name: string | null }> = uploaderIds.length
+      ? await this.dataSource.query(`SELECT id, name FROM users WHERE id = ANY($1::uuid[])`, [uploaderIds])
+      : [];
+    const uploaderName = new Map(nameRows.map((r) => [r.id, r.name]));
 
     const documentIds = documents.map((doc) => doc.id);
     const reviews =
@@ -111,14 +124,20 @@ export class ReviewService {
       make: doc.make ?? null,
       model: doc.model ?? null,
       year: doc.year ?? null,
+      yearTo: doc.yearTo ?? null,
+      years: yearLabel(doc.year, doc.yearTo),
       warrantyType: doc.warrantyType ?? null,
       warrantyKind: doc.warrantyKind || "regular",
       assetType: doc.assetType ?? null,
       vin: doc.ownerVin ?? null,
       vinDetected: !!detectedVin.get(doc.id),
+      uploadedBy: doc.uploadedBy ?? null,
+      uploaderName: (doc.uploadedBy && uploaderName.get(doc.uploadedBy)) || null,
       // Red flag for the reviewer: a VIN in a warranty marked Regular (shared once certified).
       // Stays on even when the uploader answered "Regular": the reviewer decides.
       vinFoundButRegular: (doc.warrantyKind || "regular") === "regular" && !!detectedVin.get(doc.id),
+      // Red flag too: the AI read it as an Extended plan / service contract ("Extended Service Contract").
+      looksExtended: (doc.warrantyKind || "regular") === "regular" && !!looksExtended.get(doc.id),
       ownerConfirmedKind: !!doc.kindConfirmed,
       processingStatus: doc.processingStatus,
       usableByOwner: doc.processingStatus === ProcessingStatus.PROCESSING_COMPLETE,
@@ -134,6 +153,29 @@ export class ReviewService {
         : new Set<string>([ReviewFinalStatus.IN_REVIEW]);
 
     const filtered = items.filter((item) => visibleStatuses.has(item.finalStatus));
+    // Two uploads of the same warranty waiting at once (e.g. two drivers, same truck): the
+    // duplicate rule only bites at certification, so flag each one with its twins now.
+    const sameVehicle = (a: DocumentEntity, b: DocumentEntity) => {
+      const aFrom = toYear(a.year), bFrom = toYear(b.year);
+      return a.id !== b.id &&
+        !!normalizeMake(a.make) && normalizeMake(a.make) === normalizeMake(b.make) &&
+        !!normalizeModel(a.model) && normalizeModel(a.model) === normalizeModel(b.model) &&
+        (aFrom === null || bFrom === null ||
+          (aFrom <= (lastYear(b.year, b.yearTo) ?? bFrom) && (lastYear(a.year, a.yearTo) ?? aFrom) >= bFrom));
+    };
+    const byId = new Map(documents.map((d) => [d.id, d]));
+    const shown = new Set(filtered.map((i) => i.documentId));
+    for (const item of filtered as Array<(typeof filtered)[number] & { alsoPending?: unknown[] }>) {
+      const doc = byId.get(item.documentId)!;
+      item.alsoPending = documents
+        .filter((other) => shown.has(other.id) && sameVehicle(doc, other))
+        .map((other) => ({
+          documentId: other.id,
+          originalFilename: other.originalFilename,
+          uploaderName: (other.uploadedBy && uploaderName.get(other.uploadedBy)) || null,
+          years: yearLabel(other.year, other.yearTo)
+        }));
+    }
     this.logger.log(
       `getPendingDocuments role=${role} totalReady=${documents.length} returned=${filtered.length}`
     );
@@ -148,7 +190,8 @@ export class ReviewService {
    */
   async updateMetadata(documentId: string, metadata: UpdateMetadataDto, caller: Caller = {}) {
     const touchesVehicle =
-      metadata.make !== undefined || metadata.model !== undefined || metadata.year !== undefined;
+      metadata.make !== undefined || metadata.model !== undefined || metadata.year !== undefined ||
+      metadata.yearTo !== undefined;
     const touchesPayload = touchesVehicle || metadata.vin !== undefined || metadata.chassisId !== undefined;
     let wasCertified = false;
 
@@ -170,9 +213,12 @@ export class ReviewService {
           make: clean(metadata.make) ?? document.make,
           model: clean(metadata.model) ?? document.model,
           year: metadata.year ?? document.year,
+          yearTo: metadata.yearTo !== undefined ? metadata.yearTo : document.yearTo ?? null,
           warrantyType: clean(metadata.warrantyType) ?? document.warrantyType,
           country: clean(metadata.country) ?? document.country
         };
+        // One warranty for several model years: last year after the first, at most 30 years.
+        next.yearTo = checkYearRange(next.year, next.yearTo);
 
         if (wasCertified && touchesVehicle) {
           // A certified warranty must keep a full make + model + year.
@@ -193,6 +239,7 @@ export class ReviewService {
           make: next.make,
           model: next.model,
           year: next.year,
+          yearTo: next.yearTo,
           warrantyType: next.warrantyType,
           country: next.country,
           ...(Object.keys(metaPatch).length ? { metadataJson: { ...existingMeta, ...metaPatch } } : {})
@@ -254,8 +301,19 @@ export class ReviewService {
   }
 
   /** Step 1 of 2. Reviewers and admins may do it; it records who did. */
-  async reviewerApprove(documentId: string, userId: string, comment?: string) {
+  async reviewerApprove(documentId: string, userId: string, comment?: string, checklist?: Record<string, unknown>) {
     this.logger.log(`reviewerApprove start documentId=${documentId} userId=${userId}`);
+    // The review checklist (sent by the review screen): when sent, every item must be ticked.
+    if (checklist !== undefined && checklist !== null) {
+      const unticked = REVIEW_CHECKLIST_KEYS.filter((k) => checklist[k] !== true);
+      if (unticked.length) {
+        throw new BadRequestException({
+          message: "Tick every item on the review checklist before approving.",
+          code: "checklist_incomplete",
+          unticked
+        });
+      }
+    }
     let saved!: ReviewEntity;
     try {
       saved = await this.dataSource.transaction(async (manager) => {
@@ -266,6 +324,7 @@ export class ReviewService {
             `This document is ${document.currentRepository}; only documents waiting for review can be approved.`
           );
         }
+        this.assertRead(document);
         if (review.finalStatus !== ReviewFinalStatus.IN_REVIEW) {
           throw new ConflictException(
             review.finalStatus === ReviewFinalStatus.REVIEWER_APPROVED
@@ -282,6 +341,15 @@ export class ReviewService {
         review.reviewerApprovedAt = new Date();
         review.reviewerComment = comment;
         review.finalStatus = ReviewFinalStatus.REVIEWER_APPROVED;
+        if (checklist) {
+          // Record what the reviewer confirmed (shown in the staff history).
+          const record = { ...Object.fromEntries(REVIEW_CHECKLIST_KEYS.map((k) => [k, true])), at: new Date().toISOString() };
+          await manager.query(
+            `UPDATE documents SET metadata_json = COALESCE(metadata_json, '{}'::jsonb) || jsonb_build_object('reviewChecklist', $2::jsonb)
+             WHERE id = $1`,
+            [documentId, JSON.stringify(record)]
+          );
+        }
         return manager.save(ReviewEntity, review);
       });
     } catch (err) {
@@ -314,6 +382,7 @@ export class ReviewService {
             "This document must be approved as reviewer first. An admin can do that step too, then certify."
           );
         }
+        this.assertRead(document);
         this.assertApprovable(document);
         await this.lockVehicle(manager, document.make, document.model, document.year);
         // Duplicate vehicle check BEFORE any S3 move or state change.
@@ -431,6 +500,9 @@ export class ReviewService {
           }
         } as any
       });
+      // Pins go with the document: it left the library. Kept pins would come back on
+      // restore and could push a driver past the pin limit.
+      await manager.query(`DELETE FROM warranty_pins WHERE document_id = $1`, [documentId]);
       return origin;
     });
     await this.setQdrantRepository(documentId, DocumentRepository.ARCHIVED);
@@ -497,6 +569,7 @@ export class ReviewService {
   async getReviewState(documentId: string, role?: string) {
     // Returns current workflow state for detail page button visibility.
     const document = await this.documentsService.getDocument(documentId);
+    if (document.warrantyKind === "extended") throw new NotFoundException("Document not found");
     const review = await this.reviewRepository.findOne({ where: { documentId } });
     const finalStatus = review?.finalStatus ?? ReviewFinalStatus.IN_REVIEW;
     const isPendingRepository = document.currentRepository === DocumentRepository.PENDING_REVIEW;
@@ -543,20 +616,43 @@ export class ReviewService {
     );
   }
 
+  /** A warranty must have been read (Act 1 done) before anyone approves or certifies it. */
+  private assertRead(document: DocumentEntity) {
+    const read = [
+      ProcessingStatus.AWAITING_CERTIFICATION,
+      ProcessingStatus.READY_FOR_REVIEW,
+      ProcessingStatus.SCHEMA_EXTRACTION,
+      ProcessingStatus.EMBEDDING,
+      ProcessingStatus.PROCESSING_COMPLETE
+    ];
+    if (!read.includes(document.processingStatus)) {
+      throw new ConflictException(
+        document.processingStatus === ProcessingStatus.FAILED
+          ? "This warranty could not be read, so it can't be approved. Reject it or ask for a clear copy."
+          : "This warranty is still being read. Try again in a few minutes."
+      );
+    }
+  }
+
   private async lockDocument(manager: EntityManager, documentId: string): Promise<DocumentEntity> {
     const document = await manager.findOne(DocumentEntity, {
       where: { id: documentId },
       lock: { mode: "pessimistic_write" }
     });
-    if (!document) throw new NotFoundException("Document not found");
+    // Extended warranties are private and never reviewed, approved, rejected or archived by staff.
+    if (!document || document.warrantyKind === "extended") throw new NotFoundException("Document not found");
     return document;
   }
 
-  /** Serialises every check-then-change for one normalized make|model|year. */
+  /**
+   * Serialises every check-then-change for one normalized make|model. The year is not
+   * in the key: a 2019-2023 warranty and a 2021 one clash, so they must share the lock.
+   */
   private async lockVehicle(manager: EntityManager, make?: string | null, model?: string | null, year?: number | null) {
     const key = vehicleKey(make, model, year);
     if (!key) return;
-    await manager.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`vehicle:${key}`]);
+    const makeModel = key.slice(0, key.lastIndexOf("|"));
+    await manager.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`vehicle:${makeModel}`]);
   }
 
   private async getOrCreateReview(manager: EntityManager, documentId: string): Promise<ReviewEntity> {
@@ -602,7 +698,7 @@ export class ReviewService {
    */
   private async findCertifiedSameVehicle(
     manager: EntityManager,
-    doc: Pick<DocumentEntity, "id" | "make" | "model" | "year"> & { warrantyKind?: string }
+    doc: Pick<DocumentEntity, "id" | "make" | "model" | "year"> & { warrantyKind?: string; yearTo?: number | null }
   ): Promise<VehicleCandidate[]> {
     // The duplicate rule is for Regular warranties only: two owners of the same model
     // each keep their own Extended warranty.
@@ -611,11 +707,12 @@ export class ReviewService {
     const myModel = normalizeModel(doc.model);
     if (!myMake || doc.year === null || doc.year === undefined) return [];
     const rows: Array<Record<string, any>> = await manager.query(
-      `SELECT id, original_filename, make, model, year
-         FROM documents
-        WHERE current_repository = 'certified' AND warranty_kind = 'regular' AND id <> $1 AND year = $2::int
-        ORDER BY uploaded_at ASC`,
-      [doc.id, doc.year]
+      `SELECT d.id, d.original_filename, d.make, d.model, d.year, d.year_to
+         FROM documents d
+        WHERE d.current_repository = 'certified' AND d.warranty_kind = 'regular' AND d.id <> $1
+          AND ${overlapsYearsSql("d", "$2", "$3")}
+        ORDER BY d.uploaded_at ASC`,
+      [doc.id, doc.year, doc.yearTo ?? doc.year]
     );
     return rows
       .map((r) => ({
@@ -623,7 +720,8 @@ export class ReviewService {
         originalFilename: r.original_filename as string,
         make: r.make as string | null,
         model: r.model as string | null,
-        year: r.year === null || r.year === undefined ? null : Number(r.year)
+        year: r.year === null || r.year === undefined ? null : Number(r.year),
+        yearTo: toYear(r.year_to)
       }))
       .filter((c) => normalizeMake(c.make) === myMake && normalizeModel(c.model) === myModel);
   }
@@ -650,13 +748,15 @@ export class ReviewService {
     });
     throw new ConflictException({
       statusCode: 409,
-      message: `A certified warranty for ${existing.make || doc.make} ${existing.model || doc.model} ${doc.year} already exists.`,
+      message: `A certified warranty for ${existing.make || doc.make} ${existing.model || doc.model} ${yearLabel(existing.year, existing.yearTo)} already exists, and its model years overlap this one.`,
       duplicateOf: {
         documentId: existing.id,
         filename: existing.originalFilename,
         make: existing.make,
         model: existing.model,
         year: existing.year,
+        yearTo: existing.yearTo ?? null,
+        years: yearLabel(existing.year, existing.yearTo),
         status: DocumentRepository.CERTIFIED
       }
     });

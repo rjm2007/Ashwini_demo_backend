@@ -94,13 +94,17 @@ export class QueryService {
       );
     }
     const [doc] = await this.messageRepository.manager.query(
-      `SELECT current_repository, uploaded_by FROM documents WHERE id = $1`, [documentId]
+      `SELECT current_repository, uploaded_by, warranty_kind FROM documents WHERE id = $1`, [documentId]
     );
     // Drivers may pin chat only to a document they uploaded themselves.
     if (!doc) {
       throw new NotFoundException("Document not found");
     }
     if (role !== "admin" && role !== "reviewer" && doc.uploaded_by !== userId) {
+      throw new NotFoundException("Document not found");
+    }
+    // Extended warranties are private to their owner, also from staff.
+    if (doc.warranty_kind === "extended" && doc.uploaded_by !== userId) {
       throw new NotFoundException("Document not found");
     }
     if (doc.current_repository === "archived") {

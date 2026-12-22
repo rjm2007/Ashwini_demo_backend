@@ -23,6 +23,13 @@ export class UpdateMetadataDto {
   @Max(2100)
   year?: number;
 
+  /** Last model year when one warranty covers several (e.g. 2019-2023). null clears it. */
+  @IsOptional()
+  @IsInt()
+  @Min(1900)
+  @Max(2100)
+  yearTo?: number | null;
+
   // Free text in the editor; the column is varchar(20). Certify recomputes it.
   @IsOptional()
   @IsString()

@@ -45,3 +45,26 @@ export const DETECTED_VIN_SQL = `COALESCE(
   NULLIF(d.metadata_json->>'chassis_id', ''),
   NULLIF(d.master_schema_json->'vehicle'->'chassis_id'->>'value', '')
 )`;
+
+/**
+ * SQL expression: true when the AI read the document (alias d) as an Extended plan / service
+ * contract ("BlueRoute Extended Service Contract"), whatever kind the uploader chose. Raises
+ * the same "is this Extended?" question as a VIN does.
+ */
+export const LOOKS_EXTENDED_SQL = `(
+  LOWER(COALESCE(d.master_schema_json->'warranty_program'->>'program_type', '')) LIKE 'extended%'
+  OR LOWER(COALESCE(d.master_schema_json->'document'->>'document_type', '')) ~ '(extended|service_contract)'
+)`;
+
+/**
+ * True when two VINs clearly name different vehicles. Tolerant of a partial VIN read from a
+ * scan: one ending with the other (at least 6 characters) counts as the same vehicle.
+ */
+export function vinsDiffer(a?: string | null, b?: string | null): boolean {
+  const x = String(a || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const y = String(b || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (x.length < 6 || y.length < 6) return false;
+  if (x === y) return false;
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+  return !long.endsWith(short);
+}

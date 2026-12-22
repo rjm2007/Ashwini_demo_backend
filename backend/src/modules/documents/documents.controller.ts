@@ -68,6 +68,14 @@ function parseUploadOptions(body: Record<string, unknown> | undefined): UploadOp
     year = Number(yearText);
     if (!Number.isInteger(year) || year < 1900 || year > 2100) throw new BadRequestException("year must be a 4-digit number.");
   }
+  const yearToText = text("yearTo", 4);
+  let yearTo: number | null = null;
+  if (yearToText !== null) {
+    yearTo = Number(yearToText);
+    if (!Number.isInteger(yearTo) || yearTo < 1900 || yearTo > 2100) {
+      throw new BadRequestException("yearTo must be a 4-digit number.");
+    }
+  }
   const purchaseDate = text("purchaseDate", 10);
   if (purchaseDate !== null) {
     const d = new Date(`${purchaseDate}T00:00:00Z`);
@@ -84,6 +92,7 @@ function parseUploadOptions(body: Record<string, unknown> | undefined): UploadOp
     make: text("make", 100),
     model: text("model", 100),
     year,
+    yearTo,
     vin: text("vin", 64),
     purchaseDate
   };

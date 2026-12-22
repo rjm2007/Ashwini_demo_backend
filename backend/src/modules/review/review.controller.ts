@@ -48,7 +48,7 @@ export class ReviewController {
     @Req() req: Request & { user?: any }
   ) {
     // Step 1 of 2. Admins may do it too; the review row records who did.
-    return this.reviewService.reviewerApprove(documentId, req.user?.userId, dto.comment);
+    return this.reviewService.reviewerApprove(documentId, req.user?.userId, dto.comment, dto.checklist);
   }
 
   @Post(":documentId/admin-approve")

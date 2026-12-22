@@ -87,6 +87,8 @@ def _claim_act2(document_id: str, resume: bool) -> bool:
                 WHERE id = :id
                   AND current_repository::text IN ('pending_review', 'reviewer_approved', 'certified')
                   AND NOT (processing_status::text = ANY(:blocked))
+                  -- Never index a document that has not been read yet (Act 1 not done).
+                  AND processing_status::text NOT IN ('uploaded', 'parsing', 'structuring', 'classifying', 'ocr_in_progress')
                 RETURNING id
             """),
             {"id": document_id, "blocked": blocked},
@@ -633,6 +635,18 @@ async def _run_schema_pipeline(
         logger.info("[%s] schema year %s has no model-year evidence; not used", document_id, year_val)
         year_val = None
 
+    # One maker's warranty for several model years ("2019-2023 Model Year").
+    from ..services.vehicle_values import find_model_year_range
+    year_range = find_model_year_range(
+        plain_text or md_content or "",
+        (years.get("from"), years.get("to")) if isinstance(years, dict) else None,
+    )
+    if year_range:
+        logger.info("[%s] model-year range %s-%s found in the document", document_id, *year_range)
+    # The plan's own purchase date, written in an Extended warranty (used when the uploader left it empty).
+    from ..services.vehicle_values import find_plan_purchase_date
+    plan_date = find_plan_purchase_date(plain_text or md_content or "")
+
     from sqlalchemy import text as sqla_text
     with SessionLocal() as session:
         session.execute(
@@ -645,7 +659,23 @@ async def _run_schema_pipeline(
                     -- win, extraction only fills fields that are still empty.
                     make                    = COALESCE(NULLIF(make, ''), :make),
                     model                   = COALESCE(NULLIF(model, ''), :model),
-                    year                    = COALESCE(year, :year),
+                    -- A model-year range found in the PDF widens a Regular upload that is
+                    -- still in review, when its year (if any) is inside the range and nobody
+                    -- set a range yet. Certified ones are never changed here.
+                    year                    = CASE WHEN CAST(:rfrom AS int) IS NOT NULL AND year_to IS NULL
+                                                    AND warranty_kind = 'regular'
+                                                    AND current_repository = 'pending_review'
+                                                    AND (year IS NULL OR year BETWEEN CAST(:rfrom AS int) AND CAST(:rto AS int))
+                                                   THEN CAST(:rfrom AS int)
+                                                   ELSE COALESCE(year, :year) END,
+                    year_to                 = CASE WHEN CAST(:rfrom AS int) IS NOT NULL AND year_to IS NULL
+                                                    AND warranty_kind = 'regular'
+                                                    AND current_repository = 'pending_review'
+                                                    AND (year IS NULL OR year BETWEEN CAST(:rfrom AS int) AND CAST(:rto AS int))
+                                                   THEN CAST(:rto AS int)
+                                                   ELSE year_to END,
+                    owner_purchase_date     = CASE WHEN warranty_kind = 'extended' AND owner_purchase_date IS NULL
+                                                   THEN CAST(:pdate AS date) ELSE owner_purchase_date END,
                     metadata_json           = CAST(:meta AS jsonb)
                                               || COALESCE(metadata_json, '{}'::jsonb),
                     updated_at              = NOW()
@@ -658,6 +688,9 @@ async def _run_schema_pipeline(
                 "make": make_val,
                 "model": model_val,
                 "year": year_val,
+                "rfrom": year_range[0] if year_range else None,
+                "rto": year_range[1] if year_range else None,
+                "pdate": plan_date,
                 "meta": json.dumps({k: v for k, v in {
                     "vin": asset.get("vin"),
                     "chassis_id": asset.get("chassis_id"),

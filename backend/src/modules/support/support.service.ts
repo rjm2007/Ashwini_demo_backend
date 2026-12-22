@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
 import { CreateTicketDto } from "./dto/create-ticket.dto";
@@ -20,7 +20,8 @@ export class SupportService {
       const rows = await this.ticketRepo.query(
         `SELECT 1 FROM documents d
           WHERE d.id = $1
-            AND ($3::boolean
+            -- Staff may name any document except someone else's Extended warranty (private).
+            AND (($3::boolean AND NOT (d.warranty_kind = 'extended' AND d.uploaded_by IS DISTINCT FROM $2))
                  OR d.uploaded_by = $2
                  OR (d.current_repository = 'certified' AND d.warranty_kind = 'regular')
                  OR EXISTS (SELECT 1 FROM defects f WHERE f.document_id = d.id AND f.created_by = $2))`,
@@ -35,13 +36,18 @@ export class SupportService {
       );
       if (!rows.length) throw new NotFoundException("Session not found");
     }
+    // Postgres text can't hold NUL characters: drop them instead of failing with a 500.
+    const clean = (v?: string) => (v === undefined ? v : v.replace(/\u0000/g, ""));
+    if (![dto.note, dto.question, dto.answerSnapshot].some((v) => (clean(v) ?? "").trim().length > 0)) {
+      throw new BadRequestException("Please write a message for our team.");
+    }
     const ticket = this.ticketRepo.create({
       documentId: dto.documentId,
       sessionId: dto.sessionId,
       raisedBy: userId,
-      question: dto.question,
-      answerSnapshot: dto.answerSnapshot,
-      note: dto.note,
+      question: clean(dto.question),
+      answerSnapshot: clean(dto.answerSnapshot),
+      note: clean(dto.note),
       status: "open"
     });
     await this.ticketRepo.save(ticket);
@@ -86,7 +92,8 @@ export class SupportService {
       document: r.document_id
         ? {
             documentId: r.document_id,
-            filename: r.original_filename ?? null,
+            // Extended warranties are private: no file name in the staff inbox.
+            filename: r.warranty_kind === "extended" ? null : r.original_filename ?? null,
             make: r.make ?? null,
             model: r.model ?? null,
             year: r.year === null || r.year === undefined ? null : Number(r.year),

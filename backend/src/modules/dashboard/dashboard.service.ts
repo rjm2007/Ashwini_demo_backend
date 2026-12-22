@@ -10,7 +10,10 @@ export class DashboardService {
     // columns) are loaded into memory. ownerId limits them to one driver's uploads.
     const own = ownerId !== undefined;
     // A driver's "deleted" (archived) uploads are hidden from their list, so they are not counted either.
-    const where = own ? "WHERE uploaded_by::text = $1 AND current_repository <> 'archived'" : "";
+    // Staff counts leave out Extended warranties: they are private and never reviewed.
+    const where = own
+      ? "WHERE uploaded_by::text = $1 AND current_repository <> 'archived'"
+      : "WHERE warranty_kind <> 'extended'";
     const params = own ? [ownerId] : [];
     const [byRepository, byStatus, confidence] = await Promise.all([
       this.dataSource.query(

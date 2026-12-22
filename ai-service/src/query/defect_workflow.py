@@ -459,14 +459,26 @@ def _clause_explanation(decision, row, elig, interp_public, confidence=None):
     name = row.get("coverage_name")
     if decision == "POSSIBLY_COVERED" and confidence is not None and confidence < 0.5:
         return (f"This might fall under your {name} coverage, but the warranty wording is not a clear "
-                "match for your problem, so a reviewer should confirm it.")
+                "match for your problem, so the maker decides. Ask your dealer to check.")
     if decision == "INFORMATION_ONLY":
         return f"Relates to your {name} coverage. Add the truck's purchase date and current mileage in the fields above the chat box, then ask again to check it."
     if decision == "COVERED":
         return f"Covered under your {name} coverage — your truck is within the limits."
     if decision == "POSSIBLY_COVERED":
         return f"Matches your {name} coverage, but your truck is outside the time or mileage limit, so it needs a quick review."
-    return f"Your {name} coverage does not apply here — either an exclusion applies, the defect doesn't match this coverage, or your truck is well outside this coverage's time or mileage limit."
+    # Say the concrete reason, not "either ... or ... or".
+    e = elig if isinstance(elig, dict) else {}
+    ml, cur = e.get("warranty_mileage_limit"), e.get("current_mileage")
+    if e.get("mileage_eligible") is False and ml is not None and cur is not None:
+        return (f"Not covered: your {name} coverage ends at {int(ml):,} miles and your truck is at "
+                f"{int(cur):,} miles.")
+    if e.get("time_eligible") is False:
+        end = e.get("warranty_expiration_date")
+        return (f"Not covered: your {name} coverage ran out on {_fmt_date(end)}." if end
+                else f"Not covered: your truck is past the time limit of your {name} coverage.")
+    if e.get("mileage_eligible") is False:
+        return f"Not covered: your truck is over the mileage limit of your {name} coverage."
+    return f"Your {name} coverage does not name this part, so it does not cover this problem."
 
 def _confidence_word(score):
     if score is None:
@@ -480,7 +492,7 @@ def _confidence_word(score):
 def _verdict_header(decision):
     return {
         "COVERED": "✅ **Covered**",
-        "POSSIBLY_COVERED": "⚠️ **Possibly Covered — Needs Review**",
+        "POSSIBLY_COVERED": "⚠️ **Possibly Covered — Ask Your Dealer**",
         "NOT_COVERED": "❌ **Not Covered**",
         "INFORMATION_ONLY": "ℹ️ **We need a bit more information**",
     }.get(decision, "ℹ️ **Result**")
@@ -502,7 +514,9 @@ def _limits_phrase(e):
 
 def _truck_status_phrase(e):
     bits = []
-    if e.get("purchase_date"):
+    if e.get("purchase_date") and e.get("plan_start"):
+        bits.append(f"covered by a plan that started {_fmt_date(e['purchase_date'])}")
+    elif e.get("purchase_date"):
         bits.append(f"purchased {_fmt_date(e['purchase_date'])}")
     if e.get("current_mileage") is not None:
         bits.append(f"now at {int(e['current_mileage']):,} miles")
@@ -623,7 +637,47 @@ def _add_specific_rows(matched: list[dict], all_rows: list[dict], terms: dict, i
             rr["_match_score"] = 0.5
             out.append(rr)
             have.add(str(r.get("coverage_id")))
+    # No candidate NAMES the part (e.g. only a system-level 'Engine' row for a starter motor):
+    # a broad row whose TEXT lists the part ("Basic: ... alternator and starter motor") joins.
+    if max([rules.name_specificity(r, terms) for r in out] or [0.0]) < 1.0:
+        for r in all_rows:
+            if str(r.get("coverage_id")) in have or _is_secondary_row(r):
+                continue
+            if rules.text_specificity(r, terms) >= 1.0:
+                rr = dict(r)
+                rr["_match_score"] = 0.45
+                out.append(rr)
+                have.add(str(r.get("coverage_id")))
     return out
+
+
+_VAGUE_RE = re.compile(r"\b(unidentified|unspecified|unknown|undetermined|general|unclear)\b", re.I)
+
+
+def _is_vague(interp: dict) -> bool:
+    """The interpreter could not tie the problem to a part."""
+    comp = str(interp.get("interpreted_component") or "").strip()
+    targets = interp.get("candidate_targets") or []
+    top = max([float((t or {}).get("confidence") or 0) for t in targets] or [0.0])
+    return (not comp or bool(_VAGUE_RE.search(comp))) and top < 0.35
+
+
+def _text_fallback_match(all_rows: list[dict], terms: dict) -> list[dict]:
+    """Last resort before 'part not listed': rows whose own TEXT names the failed part
+    (a broad 'Basic Coverage' row listing 'alternator and starter motor'). The clause
+    decider still reads the row text, so a row that names the part only to exclude it
+    is decided as such."""
+    scored = []
+    for r in all_rows:
+        if _is_secondary_row(r):
+            continue
+        spec = rules.text_specificity(r, terms)
+        if spec >= 1.0:
+            rr = dict(r)
+            rr["_match_score"] = 0.4
+            scored.append((spec, rr))
+    scored.sort(key=lambda x: -x[0])
+    return [rr for _, rr in scored[:3]]
 
 
 def _excl_entry(result: str, score: float, explanation: str, heading: str | None = None,
@@ -641,12 +695,17 @@ def _mismatch_sentence(mm: dict) -> str:
 def _verdict_message(decision, primary, real, component, note, exclusion, mismatch, cap, info_only):
     lines = [_verdict_header(decision), ""]
     heading = primary.get("warranty_heading") if primary else None
+    # "Engine Coverage" + " coverage" read as "Engine Coverage coverage": add the word only
+    # when the heading does not already end with it.
+    h_low = str(heading or "").strip().lower()
+    heading_cov = f"**{heading}**" if h_low.endswith(("coverage", "warranty", "plan", "protection")) else f"**{heading}** coverage"
+    heading_plan = f"**{heading}**" if h_low.endswith(("plan", "coverage", "warranty", "protection")) else f"**{heading}** plan"
     if mismatch:
         lines.append("⚠️ **Wrong vehicle?** " + _mismatch_sentence(mismatch))
         lines.append("")
     if info_only and not mismatch:
         lines.append(
-            f"Your **{component}** problem looks like it falls under your **{heading}** coverage. "
+            f"Your **{component}** problem looks like it falls under your {heading_cov}. "
             "To tell you for sure, add the truck's **purchase date** and **current mileage**, then ask again."
         )
         return "\n".join(lines)
@@ -668,15 +727,19 @@ def _verdict_message(decision, primary, real, component, note, exclusion, mismat
                      "If you believe it should be covered, a warranty reviewer can take a closer look.")
         return "\n".join(lines)
     elif decision == "COVERED":
-        lines.append(f"Good news — your **{component}** problem is **covered** under your **{heading}** coverage.")
+        lines.append(f"Good news — your **{component}** problem is **covered** under your {heading_cov}.")
     elif decision == "POSSIBLY_COVERED" and note == "optional_plan":
-        lines.append(f"Your **{component}** problem is covered by the **{heading}** plan, which is an optional "
+        lines.append(f"Your **{component}** problem is covered by the {heading_plan}, which is an optional "
                      "plan. It is covered only if this truck has that plan, so a reviewer should confirm.")
     elif decision == "POSSIBLY_COVERED" and note and note.startswith("conflict:"):
         lines.append(f"The coverage that names your **{component}** (**{heading}**) does not cover it any more, "
-                     f"but the broader **{note.split(':', 1)[1]}** coverage might. A warranty reviewer should decide.")
+                     f"but the broader **{note.split(':', 1)[1]}** coverage might. Ask your dealer to claim it under that "
+                     "coverage; the maker decides.")
+    elif decision == "POSSIBLY_COVERED" and primary.get("_unnamed"):
+        lines.append(f"Your **{component}** problem may fall under your {heading_cov}, but that coverage "
+                     "does not name this part, so the maker decides. Ask your dealer to check it.")
     elif decision == "POSSIBLY_COVERED":
-        lines.append(f"Your **{component}** problem falls under your **{heading}** coverage, but "
+        lines.append(f"Your **{component}** problem falls under your {heading_cov}, but "
                      f"{_why_possible(primary['asset_eligibility'])}, so it needs a quick review before it can be approved.")
     elif decision == "NOT_COVERED":
         lines.append(f"Unfortunately, your **{component}** problem is **not covered** under this warranty.")
@@ -687,7 +750,7 @@ def _verdict_message(decision, primary, real, component, note, exclusion, mismat
         e = primary["asset_eligibility"]
         lines.append("")
         lines.append("**Here is why:**")
-        lines.append(f"- Your **{heading}** coverage lasts {_limits_phrase(e)}.")
+        lines.append(f"- Your {heading_cov} lasts {_limits_phrase(e)}.")
         truck = _truck_status_phrase(e)
         if truck:
             lines.append(f"- Your truck was {truck}.")
@@ -780,15 +843,23 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
     component = interp_public.get("interpreted_component") or "issue"
     terms = rules.component_terms(reported_defect, interp)
 
+    # A problem too vague to tie to any part ("it makes a weird noise sometimes"): the
+    # interpreter says the component is unidentified, with low confidence. Ask for detail.
+    vague = _is_vague(interp)
+
     # 4) candidate clauses: hierarchy match, system fallback, plus rows that NAME the part
-    matched_rows = match_coverage_rows(all_rows, interp.get("candidate_targets") or [])
-    if not matched_rows:
+    matched_rows = [] if vague else match_coverage_rows(all_rows, interp.get("candidate_targets") or [])
+    if not matched_rows and not vague:
         matched_rows = _name_fallback_match(reported_defect, interp, all_rows)
-    matched_rows = _add_specific_rows(matched_rows, all_rows, terms, interp)
+    if not vague:
+        matched_rows = _add_specific_rows(matched_rows, all_rows, terms, interp)
+    if not matched_rows and not vague:
+        matched_rows = _text_fallback_match(all_rows, terms)
     for r in matched_rows:
         r["_spec"] = rules.name_specificity(r, terms)
+        r["_rank"] = max(float(r["_spec"] or 0), 0.9 * rules.text_specificity(r, terms))
         r["_optional"] = rules.is_optional_row(r, schema)
-    matched_rows.sort(key=lambda r: (_is_secondary_row(r), -float(r.get("_spec") or 0),
+    matched_rows.sort(key=lambda r: (_is_secondary_row(r), -float(r.get("_rank") or 0),
                                      -float(r.get("_match_score") or 0), str(r.get("coverage_id"))))
     matched_rows = matched_rows[:_MAX_CLAUSES]
     real_rows = [r for r in matched_rows if not _is_secondary_row(r)]
@@ -888,15 +959,26 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
                       "document_id": document_id, "quote": global_excl.get("quote"), "bbox": None}
             clauses = [clause]
             answer = _verdict_message("NOT_COVERED", None, [], component, None, global_excl, None, None, False)
+        elif vague:
+            decision, conf, clauses = "INFORMATION_ONLY", 0.3, []
+            answer = (_verdict_header("INFORMATION_ONLY") + "\n\n"
+                      "We need a little more detail to check this against your warranty. Please tell us:\n"
+                      "- **which part** seems to be the problem (for example engine, brakes, air conditioning, starter);\n"
+                      "- **what it is doing** (noise, leak, won't start, warning light) and **since when**;\n"
+                      "- any **warning light or code** on the dashboard.\n\n"
+                      "Then ask again and we will look for the matching clause.")
         else:
-            covered_systems = sorted({
-                str((r.get("coverage_hierarchy") or {}).get("system") or r.get("coverage_type") or "").strip()
-                for r in all_rows if not _is_secondary_row(r)
-            } - {""})
-            systems_text = ", ".join(s.lower() for s in covered_systems) or "the listed components"
+            # Name the coverages in the warranty's own words, not internal system labels.
+            names = []
+            for r in all_rows:
+                n = str(r.get("coverage_name") or "").strip()
+                if n and not _is_secondary_row(r) and n not in names:
+                    names.append(n)
+            listed = ", ".join(names[:6]) + (" and more" if len(names) > 6 else "")
             decision, conf, clauses = "NOT_COVERED", 0.6, []
             answer = ("❌ **Not covered: this part is not listed in the warranty.**\n\n"
-                      f"This warranty covers: {systems_text}. Your **{component}** problem does not match any of them. "
+                      + (f"This warranty lists: {listed}. " if listed else "")
+                      + f"Your **{component}** problem does not match any of them. "
                       "If you believe it should be covered, a warranty reviewer can take a closer look.")
         if mismatch:
             decision, conf = "INFORMATION_ONLY", 0.4
@@ -926,6 +1008,12 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
             if float(row.get("_spec") or 0) >= 1.0:
                 match_conf = max(match_conf, 0.6)
             decision = decide_one_clause(elig, match_conf, bool(global_excl))
+        # "Covered" needs a clause that names the part (in its name or its text). A clause that
+        # only relates to it (radiator vs "Engine Internal Components: block, head, ...") is at
+        # most "possibly covered": the maker decides.
+        unnamed = (float(row.get("_spec") or 0) < 1.0 and rules.text_specificity(row, terms) < 1.0)
+        if unnamed and decision == "COVERED":
+            decision = "POSSIBLY_COVERED"
         excluded_here = str(row.get("coverage_id")) in scoped_ids
         if excluded_here:
             decision = "NOT_COVERED"
@@ -940,6 +1028,9 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
             explanation = f"Excluded by the warranty: \"{(excl_any or {}).get('quote')}\""
         elif cap_hit:
             explanation = f"This warranty ends at {int(cap_hit['value']):,} total miles."
+        elif unnamed and decision == "POSSIBLY_COVERED":
+            explanation = (f"Your {row.get('coverage_name')} coverage does not name this part, so whether it "
+                           "covers it is the maker's call. Ask your dealer to check.")
         else:
             explanation = _clause_explanation(decision, row, elig, interp_public, cx["context_confidence_score"])
         clause_results.append({
@@ -953,7 +1044,8 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
             "page_number": cx["page_number"],
             "chunk_id": cx["chunk_id"],
             "decision": decision,
-            "asset_eligibility": elig,
+            "asset_eligibility": {**elig, "plan_start": bool(eligibility.get("purchase_date_is_plan"))}
+                                 if isinstance(elig, dict) else elig,
             "explanation": explanation,
             "document_id": document_id,
             "quote": _clause_quote(row),
@@ -963,6 +1055,7 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
             "_pos_conflict": rules.position_conflict(row, terms),
             "_cat_match": _category_match(row, interp),
             "_cx_unavailable": bool(cx.get("_unavailable")),
+            "_unnamed": unnamed,
         })
 
     # 9) the headline verdict: deterministic, from the applicable component clauses
@@ -1004,9 +1097,31 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
     rest = sorted([c for c in clause_results if c is not primary],
                   key=lambda c: (_is_secondary_result(c),) + rules._clause_sort_key(c))
     ordered = [primary] + rest
+    if exclusion_for_msg and overall == "NOT_COVERED" and exclusion_for_msg.get("quote"):
+        # The exclusion decided it: cite the exclusion's own words and page first, so the
+        # result card and "View in PDF" show the exclusion, not the coverage row it overrides.
+        ordered.insert(0, {
+            "coverage_id": "exclusion", "warranty_heading": "Warranty exclusion",
+            "coverage_type": "Exclusion", "context_confidence_score": conf,
+            "matched_context_summary": "", "why_matched": exclusion_for_msg.get("reason") or "",
+            "page_number": excl_page, "chunk_id": None, "decision": "NOT_COVERED",
+            "asset_eligibility": {}, "explanation": "The warranty explicitly excludes this.",
+            "document_id": document_id, "quote": exclusion_for_msg.get("quote"), "bbox": None,
+            "_excluded": True})
+    elif note == "not_listed" and overall == "NOT_COVERED":
+        # No row names the part: don't cite a loosely related clause (an engine clause for a
+        # wheel bearing) as if it decided. The loosely related rows follow, marked as such.
+        ordered.insert(0, {
+            "coverage_id": "not_listed", "warranty_heading": "Not in this warranty's coverage list",
+            "coverage_type": "Not listed", "context_confidence_score": conf,
+            "matched_context_summary": "", "why_matched": "",
+            "page_number": None, "chunk_id": None, "decision": "NOT_COVERED",
+            "asset_eligibility": {}, "explanation": f"This warranty does not list your {component} problem among the parts it covers.",
+            "document_id": document_id, "quote": None, "bbox": None})
     for i, c in enumerate(ordered, start=1):
         c["rank"] = i
-    real_ordered = [c for c in ordered if not _is_secondary_result(c)]
+    real_ordered = [c for c in ordered if not _is_secondary_result(c)
+                    and c.get("coverage_id") not in ("exclusion", "not_listed")]
     user_message = _verdict_message(overall, primary, real_ordered, component, note,
                                     exclusion_for_msg, mismatch, cap_hit if overall == "NOT_COVERED" else None,
                                     info_only)

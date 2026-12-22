@@ -30,6 +30,10 @@ export class DocumentEntity {
   @Column({ nullable: true })
   year?: number;
 
+  /** Last model year this warranty covers (NULL = only `year`). See common/model-years.ts. */
+  @Column({ name: "year_to", type: "int", nullable: true })
+  yearTo?: number | null;
+
   @Column({ name: "warranty_type", type: "varchar", length: 20, default: "standard" })
   warrantyType!: string;
 

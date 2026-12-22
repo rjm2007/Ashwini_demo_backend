@@ -1,10 +1,11 @@
+import { coversYear, toYear, yearLabel } from "../../common/model-years";
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { DataSource, Repository } from "typeorm";
 import { VehicleEntity } from "./entities/vehicle.entity";
 import { CreateVehicleDto, UpdateVehicleDto } from "./dto/vehicle.dto";
 import { hasControlChars, normalizeMake, normalizeModel } from "../../common/vehicle-key";
-import { isValidVin, LIVE_REPOSITORIES, normalizeVin } from "../../common/warranty-kind";
+import { DETECTED_VIN_SQL, isValidVin, LIVE_REPOSITORIES, normalizeVin, vinsDiffer } from "../../common/warranty-kind";
 
 /** At most this many saved vehicles per driver (a fleet owner has a few brands, not hundreds). */
 export const MAX_VEHICLES_PER_USER = 50;
@@ -16,20 +17,35 @@ export type VehicleWarranty = {
   make: string | null;
   model: string | null;
   year: number | null;
+  /** Last model year the warranty covers (null = only `year`). */
+  yearTo: number | null;
+  /** "2019–2023" or "2021". */
+  years: string | null;
   assetType: string | null;
   repository: string;
   processingStatus: string;
   /** Indexed and live: a defect can be checked against it now. */
   usable: boolean;
   /** Certified by the review team. */
-  reviewed: boolean;
+  reviewed: boolean | null;
   /** Uploaded by the asking driver. */
   yours: boolean;
   ownerPurchaseDate?: string | null;
   uploadedAt?: string;
+  /** Extended plan whose own text names a different VIN than this vehicle's: not used for it. */
+  vinMismatch?: boolean;
+  /** Last 6 characters of the VIN written in that plan (the driver's own file). */
+  planVinEnd?: string | null;
 };
 
-export type RegularStatus = "available" | "your_upload" | "processing" | "pending_review" | "not_found" | "needs_year";
+export type RegularStatus =
+  | "available"
+  | "your_upload"
+  | "processing"
+  | "could_not_be_read"
+  | "pending_review"
+  | "not_found"
+  | "needs_year";
 
 export type VehicleWarranties = {
   extended: VehicleWarranty[];
@@ -42,6 +58,8 @@ const REGULAR_MESSAGES: Record<RegularStatus, string> = {
   available: "The maker's warranty for this vehicle is on the platform.",
   your_upload: "Your uploaded warranty is ready to use. Our team is also reviewing it.",
   processing: "The warranty is still being read. Try again in a few minutes.",
+  could_not_be_read:
+    "We could not read your upload of the maker's warranty. Please upload a clear copy (a text PDF, not a photo) or contact support.",
   pending_review:
     "A warranty for this vehicle was uploaded and is waiting for our team's review. Upload your own copy to use it right away.",
   not_found: "We don't have the maker's warranty for this vehicle yet. Upload it and you can use it right away.",
@@ -188,9 +206,12 @@ export class VehiclesService {
   async warrantiesFor(vehicle: VehicleEntity, userId: string): Promise<VehicleWarranties> {
     const live = [...LIVE_REPOSITORIES];
     const rows: Array<Record<string, any>> = await this.dataSource.query(
-      `SELECT d.id, d.warranty_kind, d.make, d.model, d.year, d.asset_type,
+      `SELECT d.id, d.warranty_kind, d.make, d.model, d.year, d.year_to, d.asset_type,
               d.current_repository::text AS repository, d.processing_status::text AS status,
-              d.uploaded_by, d.vehicle_id, d.owner_vin, d.owner_purchase_date, d.uploaded_at
+              d.uploaded_by, d.vehicle_id, d.owner_vin, d.owner_purchase_date, d.uploaded_at,
+              ${DETECTED_VIN_SQL} AS detected_vin,
+              CASE WHEN jsonb_typeof(d.master_schema_json->'coverage_components') = 'array'
+                   THEN jsonb_array_length(d.master_schema_json->'coverage_components') ELSE 0 END AS coverage_count
          FROM documents d
         WHERE d.current_repository::text = ANY($1)
           AND (
@@ -203,8 +224,9 @@ export class VehiclesService {
 
     const myMake = normalizeMake(vehicle.make);
     const myModel = normalizeModel(vehicle.model);
-    // Shared (other people's) warranties must match the model EXACTLY (normalised) and the
-    // year when both are known; the driver's own uploads may match loosely ("VNL" ~ "VNL64T").
+    // Shared (other people's) warranties must match the model EXACTLY (normalised) and cover
+    // the vehicle's model year (year..year_to) when both are known; the driver's own uploads
+    // may match loosely ("VNL" ~ "VNL64T").
     // A vehicle with no model never matches by make alone.
     const sameVehicle = (r: Record<string, any>) => {
       if (!myMake || !myModel || normalizeMake(r.make) !== myMake) return false;
@@ -213,9 +235,9 @@ export class VehiclesService {
       const own = r.uploaded_by === userId;
       const modelOk = own ? other === myModel || other.includes(myModel) || myModel.includes(other) : other === myModel;
       if (!modelOk) return false;
-      const y = r.year === null || r.year === undefined ? null : Number(r.year);
+      const y = toYear(r.year);
       if (vehicle.year === null || vehicle.year === undefined) return true;
-      return y === vehicle.year || (own && y === null);
+      return coversYear(r.year, r.year_to, vehicle.year) || (own && y === null);
     };
 
     const toWarranty = (r: Record<string, any>): VehicleWarranty => ({
@@ -224,11 +246,14 @@ export class VehiclesService {
       make: r.make ?? null,
       model: r.model ?? null,
       year: r.year === null || r.year === undefined ? null : Number(r.year),
+      yearTo: toYear(r.year_to),
+      years: yearLabel(r.year, r.year_to),
       assetType: r.asset_type ?? null,
       repository: r.repository,
       processingStatus: r.status,
       usable: r.status === "processing_complete",
-      reviewed: r.repository === "certified",
+      // Extended warranties are never reviewed: null, not "not reviewed yet".
+      reviewed: r.warranty_kind === "extended" ? null : r.repository === "certified",
       yours: r.uploaded_by === userId,
       ownerPurchaseDate: r.uploaded_by === userId ? r.owner_purchase_date ?? null : undefined,
       uploadedAt: r.uploaded_at
@@ -238,7 +263,17 @@ export class VehiclesService {
       r.uploaded_by === userId &&
       (r.vehicle_id === vehicle.id || (!!vehicle.vin && String(r.owner_vin || "").toUpperCase() === vehicle.vin.toUpperCase()));
 
-    const extended = rows.filter((r) => r.warranty_kind === "extended" && linked(r)).map(toWarranty);
+    const extended = rows
+      .filter((r) => r.warranty_kind === "extended" && linked(r))
+      .map((r) => {
+        const w = toWarranty(r);
+        // A plan written for another truck (wrong file picked at upload): flag it, never use it.
+        if (vehicle.vin && vinsDiffer(r.detected_vin, vehicle.vin)) {
+          w.vinMismatch = true;
+          w.planVinEnd = String(r.detected_vin).toUpperCase().replace(/[^A-Z0-9]/g, "").slice(-6);
+        }
+        return w;
+      });
 
     const regularRows = rows.filter(
       (r) =>
@@ -249,24 +284,34 @@ export class VehiclesService {
     );
     const regulars = regularRows.map(toWarranty);
     // No year on the vehicle and shared warranties from several years: don't guess.
-    const sharedYears = new Set(regulars.filter((w) => !w.yours && !linked(regularRows.find((r) => r.id === w.documentId)!)).map((w) => w.year));
+    const sharedYears = new Set(regulars.filter((w) => !w.yours && !linked(regularRows.find((r) => r.id === w.documentId)!)).map((w) => w.years));
     if ((vehicle.year === null || vehicle.year === undefined) && sharedYears.size > 1 && !regulars.some((w) => w.yours)) {
       return { extended, regular: null, regularStatus: "needs_year", message: REGULAR_MESSAGES.needs_year };
     }
+    // Among the driver's own unreviewed uploads, one with coverage rows (a real warranty)
+    // beats one without (an invoice or letter uploaded by mistake), even if that one is newer.
+    const hasCoverage = (w: VehicleWarranty) =>
+      Number(regularRows.find((r) => r.id === w.documentId)?.coverage_count ?? 0) > 0;
     const pick =
       regulars.find((w) => w.reviewed && w.usable) ??
+      regulars.find((w) => w.yours && w.usable && hasCoverage(w)) ??
       regulars.find((w) => w.yours && w.usable) ??
       regulars.find((w) => w.processingStatus !== "failed") ??
+      // Only the driver's own unreadable upload: say so, don't tell them nothing exists.
+      regulars.find((w) => w.yours && w.processingStatus === "failed") ??
       null;
 
     let regularStatus: RegularStatus;
     if (pick?.usable && pick.reviewed) regularStatus = "available";
     else if (pick?.usable) regularStatus = "your_upload";
+    else if (pick?.processingStatus === "failed") regularStatus = "could_not_be_read";
     else if (pick) regularStatus = "processing";
     else {
       // Someone else's upload of this vehicle may be waiting for review: say so, without its id.
       const othersPending = rows.some(
-        (r) => r.warranty_kind === "regular" && r.uploaded_by !== userId && r.repository !== "certified" && sameVehicle(r)
+        (r) =>
+          r.warranty_kind === "regular" && r.uploaded_by !== userId && r.repository !== "certified" &&
+          r.status !== "failed" && sameVehicle(r)
       );
       regularStatus = othersPending ? "pending_review" : "not_found";
     }

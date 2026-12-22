@@ -95,6 +95,9 @@ _STOP = {
     "was", "were", "are", "is", "its", "our", "your", "my", "now", "not", "but", "out", "off",
     "all", "any", "only", "than", "then", "when", "after", "before", "near", "both", "one",
     "two", "very", "keeps", "keep", "still", "just", "again", "truck", "vehicle", "unit",
+    # Words that name the vehicle itself, not the failed part ("Trailer Main Frame" must not
+    # match a trailer ROOF problem just because both say "trailer").
+    "trucks", "vehicles", "trailer", "trailers", "tractor", "tractors",
 }
 # Words that appear in many coverage names and say nothing about the failed part.
 _GENERIC = {
@@ -166,14 +169,24 @@ def position_conflict(row: dict, terms: dict[str, float]) -> bool:
     return False
 
 
-def name_specificity(row: dict, terms: dict[str, float]) -> float:
-    """How precisely a coverage row's NAME names the failed part (0 = broad / unrelated)."""
-    if position_conflict(row, terms):
-        return 0.0
-    name = str(row.get("coverage_name") or "")
+# Words that name a whole system. In "Radiator / Engine Cooling" the word "engine" only says
+# where the part sits; a row matching on it alone ("Engine Internal Components") does not name
+# the radiator.
+_SYSTEM_WORDS_RAW = (
+    "engine", "engines", "transmission", "cab", "chassis", "axle", "axles", "electrical", "emission",
+    "emissions", "hvac", "fuel", "exhaust", "drivetrain", "powertrain", "brake", "brakes", "steering",
+    "suspension",
+)
+
+
+_SYSTEM_WORDS = set(_SYSTEM_WORDS_RAW) | {_stem(w) for w in _SYSTEM_WORDS_RAW}
+
+
+def _words_specificity(text: str, terms: dict[str, float]) -> float:
+    system = _SYSTEM_WORDS
     score = 0.0
     used: set[str] = set()
-    for w in _tokens(name):
+    for w in _tokens(text):
         if w in _GENERIC:
             continue
         s = _stem(w)
@@ -186,7 +199,28 @@ def name_specificity(row: dict, terms: dict[str, float]) -> float:
         if best:
             used.add(s)
             score += best
+    if score:
+        matched = {t for t in terms if any(_term_match(u, t) for u in used)}
+        # The part words of the interpreted component (weight 1.0) that are not system words.
+        part_words = {t for t, wt in terms.items() if wt >= 1.0 and t not in system}
+        if matched and matched <= system and part_words and not (part_words & matched):
+            score *= 0.5
     return round(score, 2)
+
+
+def name_specificity(row: dict, terms: dict[str, float]) -> float:
+    """How precisely a coverage row's NAME names the failed part (0 = broad / unrelated)."""
+    if position_conflict(row, terms):
+        return 0.0
+    return _words_specificity(str(row.get("coverage_name") or ""), terms)
+
+
+def text_specificity(row: dict, terms: dict[str, float]) -> float:
+    """How clearly a coverage row's TEXT (not its name) names the failed part.
+    'Basic Vehicle Coverage: ... engine, transmission, alternator and starter motor'."""
+    if position_conflict(row, terms):
+        return 0.0
+    return _words_specificity(str((row.get("source_reference") or {}).get("text_reference") or ""), terms)
 
 
 # ---------------------------------------------------------------------------

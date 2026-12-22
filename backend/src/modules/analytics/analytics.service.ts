@@ -58,15 +58,16 @@ export class AnalyticsService {
       this.q(`
         SELECT
           COUNT(*) FILTER (
-            WHERE d.current_repository = 'pending_review'
-              AND d.processing_status IN ('ready_for_review', 'awaiting_certification')
+            WHERE d.current_repository = 'pending_review' AND d.warranty_kind = 'regular'
+              AND d.processing_status IN ('ready_for_review', 'awaiting_certification', 'schema_extraction', 'embedding', 'processing_complete')
               AND COALESCE(r.final_status::text, 'in_review') = 'in_review'
           )::int AS pending_review,
           COUNT(*) FILTER (
-            WHERE d.current_repository = 'pending_review' AND r.final_status = 'reviewer_approved'
+            WHERE d.current_repository = 'pending_review' AND d.warranty_kind = 'regular'
+              AND r.final_status = 'reviewer_approved'
           )::int AS awaiting_certification,
           COUNT(*) FILTER (
-            WHERE d.current_repository IN ('pending_review', 'certified')
+            WHERE d.current_repository IN ('pending_review', 'certified') AND d.warranty_kind = 'regular'
               AND d.processing_status NOT IN
                 ('ready_for_review', 'awaiting_certification', 'processing_complete', 'failed')
           )::int AS in_processing,
@@ -110,7 +111,9 @@ export class AnalyticsService {
         ) per_user
         ORDER BY approved + rejected DESC, name ASC`),
       this.q(`
-        SELECT x.document_id, d.original_filename, x.decision, x.at, u.name AS by
+        SELECT x.document_id,
+               CASE WHEN d.warranty_kind = 'extended' THEN NULL ELSE d.original_filename END AS original_filename,
+               x.decision, x.at, u.name AS by
         FROM (
           SELECT document_id, 'reviewer_approved' AS decision, reviewer_approved_at AS at, reviewer_id AS user_id
             FROM reviews WHERE reviewer_approved_at IS NOT NULL
@@ -157,19 +160,25 @@ export class AnalyticsService {
   }
 
   private async documents() {
-    const [byRepo, byStatus, byMake, failed] = await Promise.all([
-      this.q(`SELECT current_repository::text AS key, COUNT(*)::int AS count FROM documents GROUP BY 1`),
-      this.q(`SELECT processing_status::text AS key, COUNT(*)::int AS count FROM documents GROUP BY 1`),
+    // Regular warranties only: drivers' Extended plans are private and never reviewed, so staff
+    // could not match those numbers to anything they can open. They are one count instead.
+    const [byRepo, byStatus, byMake, failed, extended] = await Promise.all([
+      this.q(`SELECT current_repository::text AS key, COUNT(*)::int AS count FROM documents
+              WHERE warranty_kind = 'regular' GROUP BY 1`),
+      this.q(`SELECT processing_status::text AS key, COUNT(*)::int AS count FROM documents
+              WHERE warranty_kind = 'regular' GROUP BY 1`),
       this.q(`
         SELECT MIN(TRIM(make)) AS make, COUNT(*)::int AS count
         FROM documents
-        WHERE COALESCE(TRIM(make), '') <> ''
+        WHERE COALESCE(TRIM(make), '') <> '' AND warranty_kind = 'regular'
         GROUP BY LOWER(TRIM(make))
         ORDER BY count DESC, make ASC
         LIMIT 10`),
       this.q(`
         SELECT COUNT(*)::int AS count FROM documents
-        WHERE processing_status = 'failed' AND updated_at >= NOW() - INTERVAL '7 days'`)
+        WHERE processing_status = 'failed' AND updated_at >= NOW() - INTERVAL '7 days'`),
+      this.q(`SELECT COUNT(*)::int AS count FROM documents
+              WHERE warranty_kind = 'extended' AND current_repository <> 'archived'`)
     ]);
     const byRepository = toMap(byRepo);
     return {
@@ -177,7 +186,9 @@ export class AnalyticsService {
       byRepository,
       byProcessingStatus: toMap(byStatus),
       byMake: byMake.map((r) => ({ make: r.make, count: num(r.count) })),
-      failedLast7d: num(failed[0]?.count)
+      failedLast7d: num(failed[0]?.count),
+      // Drivers' private Extended plans (not in the numbers above; never reviewed, staff can't open them).
+      extendedPrivate: num(extended[0]?.count)
     };
   }
 
@@ -353,16 +364,22 @@ export class AnalyticsService {
           COUNT(*) FILTER (WHERE d.uploaded_at < NOW() - INTERVAL '3 days')::int AS over_three
         FROM documents d
         LEFT JOIN reviews r ON r.document_id = d.id
-        WHERE d.current_repository = 'pending_review'
-          AND d.processing_status IN ('ready_for_review', 'awaiting_certification')
+        -- Same rule as the review queue (GET /review/pending): Regular uploads waiting for review,
+        -- read or already indexed (uploads are indexed straight away since 2026-12-22).
+        WHERE d.current_repository = 'pending_review' AND d.warranty_kind = 'regular'
+          AND d.processing_status IN ('ready_for_review', 'awaiting_certification', 'schema_extraction', 'embedding', 'processing_complete')
           AND COALESCE(r.final_status::text, 'in_review') = 'in_review'`),
       this.q(`
         SELECT COUNT(*)::int AS total, MIN(r.reviewer_approved_at) AS oldest
         FROM documents d
         JOIN reviews r ON r.document_id = d.id
-        WHERE d.current_repository = 'pending_review' AND r.final_status = 'reviewer_approved'`),
+        WHERE d.current_repository = 'pending_review' AND d.warranty_kind = 'regular'
+          AND r.final_status = 'reviewer_approved'`),
       this.q(`
-        SELECT id, original_filename, LEFT(error_message, 300) AS error, updated_at,
+        SELECT id,
+               -- Extended warranties are private: no file name for staff.
+               CASE WHEN warranty_kind = 'extended' THEN NULL ELSE original_filename END AS original_filename,
+               LEFT(error_message, 300) AS error, updated_at,
                COUNT(*) OVER ()::int AS total
         FROM documents
         WHERE processing_status = 'failed'
@@ -535,7 +552,10 @@ export class AnalyticsService {
         SELECT act, percentile_cont(0.5) WITHIN GROUP (ORDER BY ms)::float AS median_ms, COUNT(*)::int AS runs
         FROM per GROUP BY act`),
       this.q(`
-        SELECT id, original_filename, LEFT(error_message, 300) AS error, updated_at
+        SELECT id,
+               -- Extended warranties are private: no file name for staff.
+               CASE WHEN warranty_kind = 'extended' THEN NULL ELSE original_filename END AS original_filename,
+               LEFT(error_message, 300) AS error, updated_at
         FROM documents
         WHERE processing_status = 'failed' AND updated_at >= NOW() - INTERVAL '30 days'
         ORDER BY updated_at DESC

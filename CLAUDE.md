@@ -22,7 +22,7 @@ Migrations must stay idempotent: they re-run on every `up`. Internal ports (5432
 
 ## End-to-end flow
 1. `POST /documents/upload` (fields: `warrantyKind` regular|extended, `assetType`, `vehicleId`, `make`/`model`/`year`, `vin`, `purchaseDate`) → S3 `private-session/{id}/original.pdf` → ai-service `/internal/parse/{id}`: Act 1 (Docling parse → tree → classify → `awaiting_certification`) then Act 2 straight away (schema extraction → chunks → embeddings → Qdrant → `processing_complete`). The uploader can use it from then on.
-2. Human review: `/review/*`. Admin certify moves S3 to `certified/{country}/{make}/{model}/{year}/{id}/` and relabels the Qdrant repository; it only triggers Act 2 if the document was never indexed.
+2. Human review (Regular only; Extended warranties are never reviewed and staff can't see someone else's): `/review/*`. Admin certify moves S3 to `certified/{country}/{make}/{model}/{year}/{id}/` and relabels the Qdrant repository; it only triggers Act 2 if the document was never indexed.
 3. Chat `/query/sessions/:id/messages` → ai-service `/query/answer`. Defects `/defects` → `/defect/answer` (once per warranty checked). Retrieval by `documentId` reads any live repository (pending_review, reviewer_approved, certified): the backend decides who may name which document. Retrieval without a document id only sees `repository=certified`.
 
 ## Do not
