@@ -30,6 +30,13 @@ export class DefectEntity {
   @Column({ name: "current_mileage", type: "int", nullable: true })
   currentMileage?: number;
 
+  /** The asset was bought used (migration 016); the maker's warranty ran from inServiceDate. */
+  @Column({ name: "bought_used", type: "boolean", nullable: true })
+  boughtUsed?: boolean | null;
+
+  @Column({ name: "in_service_date", type: "date", nullable: true })
+  inServiceDate?: string | null;
+
   @Column({ nullable: true })
   make?: string;
 

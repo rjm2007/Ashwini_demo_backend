@@ -1,4 +1,4 @@
-import { IsDateString, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from "class-validator";
+import { IsBoolean, IsDateString, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from "class-validator";
 import { ASSET_TYPES } from "../../../common/warranty-kind";
 import { IsNotFutureDate } from "../../../common/validators/not-future-date";
 
@@ -42,6 +42,17 @@ export class CreateVehicleDto {
   @Min(0)
   @Max(5_000_000)
   currentMileage?: number;
+
+  /** Bought used (second-hand). */
+  @IsOptional()
+  @IsBoolean()
+  boughtUsed?: boolean;
+
+  /** Used assets: when it was first sold new / put into service (on or before purchaseDate). */
+  @IsOptional()
+  @IsDateString({ strict: true })
+  @IsNotFutureDate({ message: "The in-service date cannot be in the future." })
+  inServiceDate?: string | null;
 }
 
 export class UpdateVehicleDto {
@@ -87,4 +98,15 @@ export class UpdateVehicleDto {
   @Min(0)
   @Max(5_000_000)
   currentMileage?: number;
+
+  /** Bought used (second-hand). */
+  @IsOptional()
+  @IsBoolean()
+  boughtUsed?: boolean;
+
+  /** Used assets: when it was first sold new / put into service (on or before purchaseDate). */
+  @IsOptional()
+  @IsDateString({ strict: true })
+  @IsNotFutureDate({ message: "The in-service date cannot be in the future." })
+  inServiceDate?: string | null;
 }

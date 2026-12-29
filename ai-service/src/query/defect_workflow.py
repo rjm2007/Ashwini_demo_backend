@@ -516,6 +516,8 @@ def _truck_status_phrase(e):
     bits = []
     if e.get("purchase_date") and e.get("plan_start"):
         bits.append(f"covered by a plan that started {_fmt_date(e['purchase_date'])}")
+    elif e.get("purchase_date") and e.get("in_service"):
+        bits.append(f"first sold new on {_fmt_date(e['purchase_date'])} (bought used)")
     elif e.get("purchase_date"):
         bits.append(f"purchased {_fmt_date(e['purchase_date'])}")
     if e.get("current_mileage") is not None:
@@ -692,7 +694,7 @@ def _mismatch_sentence(mm: dict) -> str:
             ". Please check you picked the warranty for your truck. If you did, a warranty reviewer will confirm.")
 
 
-def _verdict_message(decision, primary, real, component, note, exclusion, mismatch, cap, info_only):
+def _verdict_message(decision, primary, real, component, note, exclusion, mismatch, cap, info_only, used=None):
     lines = [_verdict_header(decision), ""]
     heading = primary.get("warranty_heading") if primary else None
     # "Engine Coverage" + " coverage" read as "Engine Coverage coverage": add the word only
@@ -709,7 +711,27 @@ def _verdict_message(decision, primary, real, component, note, exclusion, mismat
             "To tell you for sure, add the truck's **purchase date** and **current mileage**, then ask again."
         )
         return "\n".join(lines)
-    if exclusion:
+    if used and used.get("kind") == "not_transferable":
+        lines.append(f"Unfortunately, your **{component}** problem is **not covered**: this truck was bought used, "
+                     "and the maker's warranty covers only the first owner.")
+        lines.append("")
+        lines.append(f"> \"{used.get('quote')}\"")
+        lines.append("")
+        lines.append("If the warranty was transferred to you in writing, ask your dealer to check.")
+        return "\n".join(lines)
+    if used and used.get("kind") == "conditional":
+        lines.append(f"Your **{component}** problem falls under your {heading_cov}, but this truck was bought used and "
+                     "the maker's warranty passes to a later owner only under a condition:")
+        lines.append("")
+        lines.append(f"> \"{used.get('quote')}\"")
+        lines.append("")
+        lines.append("Ask your dealer whether the warranty was transferred to you.")
+    elif used and used.get("kind") == "no_in_service":
+        lines.append(f"Your **{component}** problem falls under your {heading_cov}, but this truck was bought used. "
+                     "The maker's warranty starts when the truck was first sold new, which may be before you bought it, "
+                     "so it may end sooner. Add the truck's original in-service date (on the first sale papers or the "
+                     "warranty registration) for an exact answer.")
+    elif exclusion:
         lines.append(f"Unfortunately, your **{component}** problem is **not covered**: the warranty excludes it.")
         lines.append("")
         lines.append(f"> \"{exclusion['quote']}\"")
@@ -1044,7 +1066,8 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
             "page_number": cx["page_number"],
             "chunk_id": cx["chunk_id"],
             "decision": decision,
-            "asset_eligibility": {**elig, "plan_start": bool(eligibility.get("purchase_date_is_plan"))}
+            "asset_eligibility": {**elig, "plan_start": bool(eligibility.get("purchase_date_is_plan")),
+                                  "in_service": bool(eligibility.get("purchase_date_is_in_service"))}
                                  if isinstance(elig, dict) else elig,
             "explanation": explanation,
             "document_id": document_id,
@@ -1084,6 +1107,17 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
         overall = "INFORMATION_ONLY"
     if mismatch:
         overall = "INFORMATION_ONLY"
+    used_note = None
+    if (eligibility.get("bought_used") and (eligibility.get("warranty_kind") or "regular") != "extended"
+            and not mismatch and not info_only and not cap_hit):
+        transfer = rules.transfer_status(doc_text)
+        if transfer["status"] == "not_transferable" and overall in ("COVERED", "POSSIBLY_COVERED"):
+            overall, used_note = "NOT_COVERED", {"kind": "not_transferable", **transfer}
+        elif transfer["status"] == "conditional" and overall == "COVERED":
+            overall, used_note = "POSSIBLY_COVERED", {"kind": "conditional", **transfer}
+        elif (not eligibility.get("purchase_date_is_in_service") and overall == "COVERED"
+              and (primary.get("asset_eligibility") or {}).get("duration_months") is not None):
+            overall, used_note = "POSSIBLY_COVERED", {"kind": "no_in_service"}
     exclusion_for_msg = excl_any if (global_excl or (primary.get("_excluded") and overall == "NOT_COVERED")) else None
     if note == "excluded":
         note = None
@@ -1093,6 +1127,12 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
         conf = 0.6
     if excl_timed_out:
         conf = min(conf, 0.7)  # the exclusion list was not checked
+    if used_note:
+        conf = {"not_transferable": 0.85, "conditional": 0.6, "no_in_service": 0.6}[used_note["kind"]]
+        if used_note["kind"] == "no_in_service" and primary.get("decision") == "COVERED":
+            primary["decision"] = "POSSIBLY_COVERED"
+            primary["explanation"] = ("Matches this coverage, but the truck was bought used: its warranty started when it "
+                                      "was first sold new. Add the original in-service date for an exact answer.")
 
     rest = sorted([c for c in clause_results if c is not primary],
                   key=lambda c: (_is_secondary_result(c),) + rules._clause_sort_key(c))
@@ -1108,6 +1148,20 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
             "asset_eligibility": {}, "explanation": "The warranty explicitly excludes this.",
             "document_id": document_id, "quote": exclusion_for_msg.get("quote"), "bbox": None,
             "_excluded": True})
+    elif used_note and used_note.get("quote"):
+        # Used asset: the warranty's own words about a later owner decided it; cite them first.
+        ordered.insert(0, {
+            "coverage_id": "transfer",
+            "warranty_heading": ("Original owner only" if used_note["kind"] == "not_transferable"
+                                 else "Transfer to a later owner"),
+            "coverage_type": "Transfer", "context_confidence_score": conf,
+            "matched_context_summary": "", "why_matched": "",
+            "page_number": rules.quote_page(used_note["quote"], document_id), "chunk_id": None,
+            "decision": overall, "asset_eligibility": {},
+            "explanation": ("The maker's warranty covers only the first owner, and this truck was bought used."
+                            if used_note["kind"] == "not_transferable"
+                            else "The warranty passes to a later owner only under a condition; ask your dealer."),
+            "document_id": document_id, "quote": used_note["quote"], "bbox": None})
     elif note == "not_listed" and overall == "NOT_COVERED":
         # No row names the part: don't cite a loosely related clause (an engine clause for a
         # wheel bearing) as if it decided. The loosely related rows follow, marked as such.
@@ -1121,10 +1175,10 @@ def handle_defect_workflow(question, context, document_id, conversation_history)
     for i, c in enumerate(ordered, start=1):
         c["rank"] = i
     real_ordered = [c for c in ordered if not _is_secondary_result(c)
-                    and c.get("coverage_id") not in ("exclusion", "not_listed")]
+                    and c.get("coverage_id") not in ("exclusion", "not_listed", "transfer")]
     user_message = _verdict_message(overall, primary, real_ordered, component, note,
                                     exclusion_for_msg, mismatch, cap_hit if overall == "NOT_COVERED" else None,
-                                    info_only)
+                                    info_only, used=used_note)
     public = [_public_clause(c) for c in ordered]
 
     return {

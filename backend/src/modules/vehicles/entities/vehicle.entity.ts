@@ -33,6 +33,14 @@ export class VehicleEntity {
   @Column({ name: "current_mileage", type: "int", nullable: true })
   currentMileage?: number | null;
 
+  /** Bought used (second-hand): the maker's warranty runs from the in-service date (migration 016). */
+  @Column({ name: "bought_used", type: "boolean", default: false })
+  boughtUsed!: boolean;
+
+  /** When the asset was first sold new / put into service (used assets only). */
+  @Column({ name: "in_service_date", type: "date", nullable: true })
+  inServiceDate?: string | null;
+
   @CreateDateColumn({ name: "created_at" })
   createdAt!: Date;
 

@@ -698,3 +698,50 @@ def calibrate_confidence(decision: str, primary: dict, real: list[dict], note: s
     if decision == "POSSIBLY_COVERED":
         base = min(base, 0.75)  # "needs review" is never a near-certain verdict
     return round(max(0.05, min(base, 0.97)), 2)
+
+
+# ---------------------------------------------------------------------------
+# Used (second-hand) assets: does the maker's warranty pass to a later owner?
+# ---------------------------------------------------------------------------
+
+_SENT_SPLIT = re.compile(r"(?<=[.;:!?])\s+|\n{2,}")
+_NOT_TRANSFERABLE = re.compile(
+    r"\b(?:not|non)[- ]?transferable\b"
+    r"|\bmay not be (?:transferred|assigned)\b"
+    r"|\bdoes not transfer\b"
+    r"|\b(?:original|first|initial)\s+(?:retail\s+|end\s+)?(?:purchaser|owner|buyer|customer)s?\s+only\b"
+    r"|\bonly\s+(?:to|for|by)\s+the\s+(?:original|first|initial)\s+(?:retail\s+|end\s+)?(?:purchaser|owner|buyer|customer)\b"
+    r"|\b(?:terminates?|ends|is void(?:ed)?|becomes void)\s+(?:upon|on|if|when)\s+(?:the\s+)?(?:sale|resale|transfer)\b",
+    re.I)
+_TRANSFERABLE = re.compile(
+    r"\btransferr?(?:able|ed|s)?\s+to\s+(?:any\s+|a\s+|each\s+)?(?:subsequent|later|new|second|next)\s+(?:owner|purchaser|buyer)s?\b"
+    r"|\b(?:subsequent|later|new|second)\s+(?:owner|purchaser|buyer)s?\b[^.]{0,80}\b(?:remainder|balance|unexpired)\b"
+    r"|\b(?:remainder|balance|unexpired)\b[^.]{0,80}\b(?:subsequent|later|new|second)\s+(?:owner|purchaser|buyer)s?\b"
+    r"|\bis transferable\b",
+    re.I)
+_TRANSFER_CONDITION = re.compile(
+    r"\b(?:fee|charge|register|registration|registered|notify|notification|notice|application|apply|form|"
+    r"inspection|inspected|approval|approved|within\s+\d+\s+days)\b", re.I)
+
+
+def transfer_status(doc_text: str) -> dict:
+    """What the warranty's own words say about a later owner.
+    status: "not_transferable" | "conditional" | "transferable" | None (nothing said);
+    quote: the sentence that says it."""
+    if not doc_text:
+        return {"status": None, "quote": None}
+    sentences = [s.strip() for s in _SENT_SPLIT.split(doc_text) if s and len(s.strip()) > 15]
+    deny = [s for s in sentences if _NOT_TRANSFERABLE.search(s)]
+    allow = [s for s in sentences if _TRANSFERABLE.search(s) and not _NOT_TRANSFERABLE.search(s)]
+    if allow:
+        free = re.compile(r"\b(?:at\s+)?no\s+(?:extra\s+)?(?:charge|cost|fee)\b|\bfree\s+of\s+charge\b|\bwithout\s+(?:any\s+)?(?:charge|fee|cost)\b", re.I)
+        cond = [s for s in allow if _TRANSFER_CONDITION.search(free.sub(" ", s))]
+        if cond:
+            return {"status": "conditional", "quote": cond[0][:400]}
+        if deny:
+            # Both said (e.g. "transferable to later owners, except the X plan, which is not"): a person decides.
+            return {"status": "conditional", "quote": deny[0][:400]}
+        return {"status": "transferable", "quote": allow[0][:400]}
+    if deny:
+        return {"status": "not_transferable", "quote": deny[0][:400]}
+    return {"status": None, "quote": None}

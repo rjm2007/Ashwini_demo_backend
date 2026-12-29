@@ -1,4 +1,4 @@
-import { IsDateString, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min, MinLength } from "class-validator";
+import { IsBoolean, IsDateString, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min, MinLength } from "class-validator";
 import { IsNotFutureDate } from "../../../common/validators/not-future-date";
 
 /** Either vehicleId (a saved vehicle: its Extended warranty is checked first, then the
@@ -27,4 +27,15 @@ export class CreateDefectDto {
   @Min(0)
   @Max(5_000_000)
   currentMileage?: number;
+
+  /** Overrides the saved vehicle's "bought used" for this check (or sets it with documentId). */
+  @IsOptional()
+  @IsBoolean()
+  boughtUsed?: boolean;
+
+  /** Used assets: original in-service date (first sold new). Used for the maker's warranty. */
+  @IsOptional()
+  @IsDateString()
+  @IsNotFutureDate({ message: "The in-service date cannot be in the future." })
+  inServiceDate?: string;
 }

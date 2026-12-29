@@ -124,9 +124,20 @@ export class VehiclesService {
         year: dto.year ?? null,
         vin,
         purchaseDate: dto.purchaseDate ?? null,
-        currentMileage: dto.currentMileage ?? null
+        currentMileage: dto.currentMileage ?? null,
+        ...this.usedFields(!!dto.boughtUsed, dto.inServiceDate ?? null, dto.purchaseDate ?? null)
       })
     );
+  }
+
+  /** Bought used + in-service date, checked together: the date only means something for a
+   *  used asset, and it can't be after this owner's purchase date. */
+  private usedFields(boughtUsed: boolean, inServiceDate: string | null, purchaseDate: string | null) {
+    if (!boughtUsed) return { boughtUsed: false, inServiceDate: null };
+    if (inServiceDate && purchaseDate && inServiceDate > purchaseDate) {
+      throw new BadRequestException("The original in-service date must be on or before the date you bought it.");
+    }
+    return { boughtUsed: true, inServiceDate: inServiceDate || null };
   }
 
   async update(id: string, dto: UpdateVehicleDto, userId: string): Promise<VehicleEntity> {
@@ -148,6 +159,13 @@ export class VehiclesService {
     if (dto.year !== undefined) vehicle.year = dto.year;
     if (dto.purchaseDate !== undefined) vehicle.purchaseDate = dto.purchaseDate;
     if (dto.currentMileage !== undefined) vehicle.currentMileage = dto.currentMileage;
+    if (dto.boughtUsed !== undefined || dto.inServiceDate !== undefined || dto.purchaseDate !== undefined) {
+      Object.assign(vehicle, this.usedFields(
+        dto.boughtUsed ?? vehicle.boughtUsed,
+        dto.inServiceDate !== undefined ? dto.inServiceDate : vehicle.inServiceDate ?? null,
+        vehicle.purchaseDate ?? null
+      ));
+    }
     if (!vehicle.make || !vehicle.model) throw new BadRequestException("Make and model are required.");
     return this.vehiclesRepo.save(vehicle);
   }

@@ -540,7 +540,13 @@ export class DefectsService {
       targets = [{ document, kind: document.warrantyKind || "regular" }];
     }
 
+    // Bought used (second-hand): the maker's (Regular) warranty runs from the date the asset
+    // was first sold new, not from this owner's purchase. Extended plans keep their own start.
+    const boughtUsed = createDto.boughtUsed ?? vehicle?.boughtUsed ?? false;
+    const inServiceDate = boughtUsed ? createDto.inServiceDate ?? vehicle?.inServiceDate ?? null : null;
+    const inServiceFor = (t: { kind: string }) => t.kind !== "extended" && !!inServiceDate;
     const purchaseFor = (t: { document: DocumentEntity; kind: string }) =>
+      (inServiceFor(t) ? inServiceDate : null) ??
       createDto.purchaseDate ??
       (t.kind === "extended" ? t.document.ownerPurchaseDate ?? vehicle?.purchaseDate : vehicle?.purchaseDate) ??
       undefined;
@@ -567,7 +573,10 @@ export class DefectsService {
     );
     for (const t of targets) {
       const context = {
-        eligibility: { purchase_date: purchaseFor(t), purchase_date_is_plan: planDate(t), current_mileage: mileage }
+        eligibility: {
+          purchase_date: purchaseFor(t), purchase_date_is_plan: planDate(t), current_mileage: mileage,
+          warranty_kind: t.kind, bought_used: boughtUsed, purchase_date_is_in_service: inServiceFor(t)
+        }
       };
       const answer = await this.callAi(createDto.reportedDefect, t.document.id, context, [], { defectId, userId });
       const decision = answer.primary_decision || answer.coverageDecision || null;
@@ -609,8 +618,13 @@ export class DefectsService {
       documentId: decidingDoc.id,
       vehicleId: vehicle?.id ?? null,
       reportedDefect: createDto.reportedDefect,
-      purchaseDate: (purchaseFor({ document: decidingDoc, kind: winner.warrantyKind }) as any) ?? undefined,
+      // The owner's own purchase date (the in-service date of a used asset is stored apart).
+      purchaseDate: ((inServiceFor({ kind: winner.warrantyKind })
+        ? createDto.purchaseDate ?? vehicle?.purchaseDate
+        : purchaseFor({ document: decidingDoc, kind: winner.warrantyKind })) as any) ?? undefined,
       currentMileage: mileage,
+      boughtUsed,
+      inServiceDate,
       createdBy: userId,
       make: decidingDoc.make ?? vehicle?.make,
       model: decidingDoc.model ?? vehicle?.model,
